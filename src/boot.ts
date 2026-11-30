@@ -5,7 +5,7 @@ import type { Project } from './model/types';
 import { platform, setPlatform } from './platform';
 
 export interface BootDeps {
-  startIde: (b: Backend) => void;
+  startIde: (b: Backend) => void | Promise<void>;
   startRuntime: (p: Project, b: Backend) => Promise<void>;
   /** Shows an error where the user can see it (the main window is hidden in runtime mode). */
   /** Quit from the runtime menu (Cmd+Q on a Mac). */
@@ -46,7 +46,7 @@ export async function boot(backend: Backend, deps: BootDeps): Promise<void> {
     return;
   }
   if (text === null) {
-    deps.startIde(backend);
+    await deps.startIde(backend);
     await backend.showMainWindow();
     return;
   }

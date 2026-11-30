@@ -9,13 +9,15 @@ import { ssTabCount } from './ssTab';
 import type { Asset, ControlDef, FormDef, ModuleDef, Project, PropValue } from './types';
 
 export interface Command { label: string; do(p: Project): void; undo(p: Project): void }
-export interface SavePoint { pos: number; edits: number }
+export interface SavePoint { state: number; edits: number }
+type HistoryEntry = { command: Command; state: number };
 
 export class CommandStack {
-  private done: Command[] = [];
-  private undone: Command[] = [];
-  /** Length of `done` at the last save; -1 when that state can no longer be reached. */
-  private savedPos = 0;
+  private done: HistoryEntry[] = [];
+  private undone: HistoryEntry[] = [];
+  /** Each new history entry gets a distinct state, even after undo and a new edit at the same depth. */
+  private nextState = 1;
+  private savedState = 0;
   private externalDirty = false;
   /** Counts code edits, so a save can tell whether one happened while it was writing. */
   private externalEdits = 0;
@@ -24,20 +26,20 @@ export class CommandStack {
 
   get canUndo(): boolean { return this.done.length > 0; }
   get canRedo(): boolean { return this.undone.length > 0; }
-  get undoLabel(): string | null { return this.done.length ? this.done[this.done.length - 1].label : null; }
-  get isDirty(): boolean { return this.externalDirty || this.done.length !== this.savedPos; }
+  get undoLabel(): string | null { return this.done.at(-1)?.command.label ?? null; }
+  private get currentState(): number { return this.done.at(-1)?.state ?? 0; }
+  get isDirty(): boolean { return this.externalDirty || this.currentState !== this.savedState; }
 
   execute(c: Command): void {
     c.do(this.getProject());
-    this.done.push(c);
-    if (this.undone.length && this.savedPos > this.done.length - 1) this.savedPos = -1; // saved state was on the redo branch
+    this.done.push({ command: c, state: this.nextState++ });
     this.undone = [];
     this.onChange();
   }
   undo(): boolean {
     const c = this.done[this.done.length - 1];
     if (!c) return false;
-    c.undo(this.getProject()); // if this throws, the stacks stay as they were
+    c.command.undo(this.getProject()); // if this throws, the stacks stay as they were
     this.done.pop();
     this.undone.push(c);
     this.onChange();
@@ -46,17 +48,17 @@ export class CommandStack {
   redo(): boolean {
     const c = this.undone[this.undone.length - 1];
     if (!c) return false;
-    c.do(this.getProject()); // if this throws, the stacks stay as they were
+    c.command.do(this.getProject()); // if this throws, the stacks stay as they were
     this.undone.pop();
     this.done.push(c);
     this.onChange();
     return true;
   }
   /** The state a save is about to write; pass it to `markSaved` once the write is done. */
-  savePoint(): SavePoint { return { pos: this.done.length, edits: this.externalEdits }; }
+  savePoint(): SavePoint { return { state: this.currentState, edits: this.externalEdits }; }
   /** Without a point: the current state. With one: only what the save wrote, so edits made meanwhile stay dirty. */
   markSaved(at: SavePoint = this.savePoint()): void {
-    this.savedPos = at.pos;
+    this.savedState = at.state;
     if (at.edits === this.externalEdits) this.externalDirty = false;
     this.onChange();
   }

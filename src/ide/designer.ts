@@ -655,7 +655,11 @@ export function registerDesignerActions(ide: IdeState, actions: IdeActions, refr
     if (ide.mode !== 'design' || ide.activeView.kind !== 'designer') return null;
     const form = formOf(ide, ide.activeView.formId);
     if (!form || ide.selection?.formId !== form.id) return null;
-    return { form, ids: ide.selection.ids.filter(i => form.controls.some(c => c.id === i && !isMenu(c))) };   // menus: the Menu Editor
+    const { ids } = ide.selection;
+    return { form, ids: withControlIndex(form, () => ids.filter(id => {
+      const c = controlById(form, id);
+      return c && !isMenu(c);   // menus: the Menu Editor
+    })) };
   };
   const withIds = (min: number, f: (form: FormDef, ids: string[]) => void) => () => {
     const c = ctx();
@@ -692,8 +696,11 @@ export function registerDesignerActions(ide: IdeState, actions: IdeActions, refr
   actions.selectAll = () => {
     const c = ctx();
     if (!c) return;
-    const parent = c.ids.length ? c.form.controls.find(x => x.id === c.ids[0])?.parentId ?? null : null;
-    ide.setSelection({ formId: c.form.id, ids: c.form.controls.filter(x => x.parentId === parent && !isMenu(x) && shownInDesign(c.form, x.id)).map(x => x.id) });
+    const ids = withControlIndex(c.form, () => {
+      const parent = controlById(c.form, c.ids[0])?.parentId ?? null;
+      return c.form.controls.filter(x => x.parentId === parent && !isMenu(x) && shownInDesign(c.form, x.id)).map(x => x.id);
+    });
+    ide.setSelection({ formId: c.form.id, ids });
   };
   const absOf = (form: FormDef, ids: string[]) => ids.map(id => absoluteRect(form, id));
   const align = (how: AlignHow) => withIds(2, (form, ids) => {

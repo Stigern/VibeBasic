@@ -49,6 +49,30 @@ test('opening an open designer activates the same window', () => {
   expect(a.el.classList.contains('active')).toBe(true);
 });
 
+test('Select All traverses a large form a bounded number of times', () => {
+  const state = new IdeState();
+  const f = state.project.forms[0];
+  const label = newControl(f, 'Label', { left: 0, top: 0 }, null);
+  const controls = Array.from({ length: 240 }, (_, i) => ({ ...label, id: `label${i}`, name: `Label${i}` }));
+  controls.push(newControl(f, 'Menu', { left: 0, top: 0 }, null));
+  let reads = 0;
+  f.controls = new Proxy(controls, {
+    get(target, key, receiver) {
+      if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  state.setActiveView({ kind: 'designer', formId: f.id });
+  state.setSelection({ formId: f.id, ids: [] });
+  const designerActions: IdeActions = {};
+  registerDesignerActions(state, designerActions);
+  const ids = controls.slice(0, -1).map(c => c.id);
+  designerActions.selectAll();
+  designerActions.selectAll();   // also exercise resolving a large existing selection
+  expect(state.selection?.ids).toEqual(ids);
+  expect(reads).toBeLessThanOrEqual(controls.length * 8);
+});
+
 test('drawing a control with tool creates it with that size and resets tool', () => {
   ide.setTool('CommandButton');
   drag([px(120, OX), px(120, OY)], [px(1320, OX), px(600, OY)]);

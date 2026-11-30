@@ -24,6 +24,8 @@ export class FileController {
   /** Called after Project > Add File added a form or module; main.ts opens its designer / code window. */
   onItemAdded: ((id: string) => void) | null = null;
 
+  private pendingWrite: Promise<void> | undefined;
+
   constructor(private ide: IdeState, private backend: Backend, private doc: Document = document, private recent?: RecentProjects) {}
 
   private fileName(): string {
@@ -121,29 +123,42 @@ export class FileController {
   }
 
   async saveAs(): Promise<boolean> {
+    const stack = this.ide.stack;
     const path = await this.backend.saveProjectDialog(`${this.ide.project.name}.vbb`);
-    if (!path) return false;
+    if (!path || this.ide.stack !== stack) return false;
     return this.writeTo(path);
   }
 
   private async writeTo(path: string): Promise<boolean> {
-    const at = this.ide.stack.savePoint();   // edits made while the file is being written are not in it
+    const stack = this.ide.stack;
+    const at = stack.savePoint();   // edits made while the file is being written are not in it
+    let pending: Promise<void> | undefined;
     try {
-      await this.backend.writeTextFile(path, serializeProject(this.ide.project));
+      const text = serializeProject(this.ide.project);
+      const write = () => this.backend.writeTextFile(path, text);
+      // Writes finish in request order, even if an earlier save is still on disk or fails.
+      pending = this.pendingWrite ? this.pendingWrite.then(write, write) : write();
+      this.pendingWrite = pending;
+      await pending;
     } catch (e) {
       await this.error(errText(e));
       return false;
+    } finally {
+      if (this.pendingWrite === pending) this.pendingWrite = undefined;
     }
-    this.ide.filePath = path;
     this.recent?.add(path);
-    this.ide.stack.markSaved(at);
-    this.updateTitle();
+    if (this.ide.stack === stack) {
+      this.ide.filePath = path;
+      stack.markSaved(at);
+      this.updateTitle();
+    }
     return true;
   }
 
-  /** True = continue (clean, saved or discarded); false = the user cancelled. */
+  /** True when the project can be left because it is clean or its changes were explicitly discarded. */
   async confirmDiscard(): Promise<boolean> {
-    if (!this.ide.stack.isDirty) return true;
+    const stack = this.ide.stack;
+    if (!stack.isDirty) return true;
     const list = h('div', { class: 'dlg98-filelist' }, h('div', {}, this.fileName()));
     const v = await showDialog98(this.doc, {
       title: 'VibeBasic',
@@ -154,7 +169,8 @@ export class FileController {
         { label: 'Cancel', value: 'cancel', cancel: true },
       ],
     });
-    if (v === 'yes') return this.save();
+    if (this.ide.stack !== stack) return false;
+    if (v === 'yes') return await this.save() && this.ide.stack === stack && !stack.isDirty;
     return v === 'no';
   }
 

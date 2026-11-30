@@ -188,3 +188,78 @@ test('a code edit made while the save is writing stays dirty', async () => {
   finish(); await p;
   expect(ide.stack.isDirty).toBe(true);
 });
+
+test('replacing an undone edit during a save keeps the replacement dirty', async () => {
+  let finish!: () => void;
+  backend.writeTextFile.mockImplementation(() => new Promise<void>(r => { finish = r; }));
+  ide.filePath = '/x/Project1.vbb';
+  makeDirty();
+  const saved = fc.save();
+  ide.stack.undo();
+  ide.stack.execute(setProjectFieldCmd('title', 'replacement'));
+  finish();
+  expect(await saved).toBe(true);
+  expect(JSON.parse(backend.writeTextFile.mock.calls[0][1]).title).toBe('x');
+  expect(ide.project.title).toBe('replacement');
+  expect(ide.stack.isDirty).toBe(true);
+});
+
+test('finishing a save cannot change the file path of a newly opened project', async () => {
+  let finish!: () => void;
+  backend.writeTextFile.mockImplementation(() => new Promise<void>(r => { finish = r; }));
+  ide.filePath = '/x/Project1.vbb';
+  makeDirty();
+  const saved = fc.save();
+  const opened = fc.open();
+  press('No');
+  await opened;
+  finish();
+  expect(await saved).toBe(true);
+  expect(ide.project.name).toBe('Saved');
+  expect(ide.filePath).toBe('/x/Saved.vbb');
+});
+
+test('a Save As dialog cannot write a replacement project to the old project’s path', async () => {
+  let choose!: (path: string) => void;
+  backend.saveProjectDialog.mockImplementation(() => new Promise<string>(r => { choose = r; }));
+  const saved = fc.saveAs();
+  await fc.open();
+  choose('/x/Project1.vbb');
+  expect(await saved).toBe(false);
+  expect(ide.filePath).toBe('/x/Saved.vbb');
+  expect(backend.writeTextFile).not.toHaveBeenCalled();
+});
+
+test('overlapping saves write the latest snapshot last', async () => {
+  let finish!: () => void;
+  let disk = '';
+  backend.writeTextFile.mockImplementationOnce(async (_path: string, text: string) => {
+    await new Promise<void>(r => { finish = r; });
+    disk = text;
+  });
+  backend.writeTextFile.mockImplementation(async (_path: string, text: string) => { disk = text; });
+  ide.filePath = '/x/Project1.vbb';
+  makeDirty();
+  const first = fc.save();
+  ide.stack.execute(setProjectFieldCmd('title', 'latest'));
+  const second = fc.save();
+  finish();
+  expect(await Promise.all([first, second])).toEqual([true, true]);
+  expect(JSON.parse(disk).title).toBe('latest');
+  expect(ide.stack.isDirty).toBe(false);
+});
+
+test('save before leaving aborts the operation if newer edits are still dirty', async () => {
+  let finish!: () => void;
+  backend.writeTextFile.mockImplementation(() => new Promise<void>(r => { finish = r; }));
+  ide.filePath = '/x/Project1.vbb';
+  makeDirty();
+  const opened = fc.open();
+  press('Yes');
+  await vi.waitFor(() => expect(backend.writeTextFile).toHaveBeenCalledOnce());
+  ide.stack.execute(setProjectFieldCmd('title', 'later'));
+  finish();
+  await opened;
+  expect(ide.project.title).toBe('later');
+  expect(ide.stack.isDirty).toBe(true);
+});

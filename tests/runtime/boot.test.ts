@@ -35,6 +35,23 @@ test('no embedded project starts IDE', async () => {
   expect(log).toEqual(['show']);
 });
 
+test('the main window stays hidden until IDE startup finishes', async () => {
+  const { b, log } = fakeBackend(null);
+  let finish!: () => void;
+  const ready = new Promise<void>(resolve => { finish = resolve; });
+  const deps = { startIde: vi.fn(() => ready), startRuntime: vi.fn(async () => {}), showError: vi.fn(async () => {}) };
+  const starting = boot(b, deps);
+  await tick();
+  try {
+    expect(deps.startIde).toHaveBeenCalledWith(b);
+    expect(log).toEqual([]);
+  } finally {
+    finish();
+    await starting;
+  }
+  expect(log).toEqual(['show']);
+});
+
 test('embedded project starts runtime', async () => {
   const p = newProject();
   p.name = 'Calc';
