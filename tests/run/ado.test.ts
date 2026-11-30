@@ -79,6 +79,19 @@ test('Recordset.Open with a lock type: Filter with And / Like, Sort DESC, AddNew
   expect(out).toEqual(['2 Ann Amount > 10 And Name Like \'A*\'', 'Bob Ann Amy Abe 4', '5 True False', '2 1 False', '2a202', ' 3251 ', ' 3265 ']);
 });
 
+test('Recordset keeps its current row after updating an INTEGER PRIMARY KEY', async () => {
+  const { out, db } = await run(`  Set rs = New ADODB.Recordset
+  rs.Open "Orders", cn, adOpenStatic, adLockOptimistic, adCmdTable
+  rs!ID = 10
+  rs.Update
+  Debug.Print rs!ID & " " & rs!Name
+  rs!Name = "Anna"
+  rs.Update
+  Debug.Print rs!ID & " " & rs!Name`);
+  expect(out).toEqual(['10 Ann', '10 Anna']);
+  expect(db.db('/app/shop.db').prepare('SELECT ID, Name FROM Orders WHERE ID = 10').get()).toEqual({ ID: 10, Name: 'Anna' });
+});
+
 test('BeginTrans / RollbackTrans undoes the changes; CommitTrans keeps them; a Command with ? parameters', async () => {
   const { out } = await run(`  Debug.Print cn.BeginTrans
   cn.Execute "DELETE FROM Orders"

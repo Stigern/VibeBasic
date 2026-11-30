@@ -47,6 +47,27 @@ describe('brief', () => {
     v.update({ Caption: 'B' });
     expect(v.el.textContent).toBe('B');
   });
+  test('DataGrid cursor patches preserve cells and update the current row and editor markers', () => {
+    const v = renderControl(mk('DataGrid', {
+      GridCols: ['Name|1215|3|0'], GridRows: ['Ann', 'Bob', 'Cid'], GridRow: 0, GridCol: 0,
+      RecordSelectors: true, AllowAddNew: true,
+    }), 'run', none);
+    const originalCell = v.el.querySelector('td[data-r="0"][data-c="0"]');
+    const marker = (row: number) => v.el.querySelector(`td[data-r="${row}"].dg-sel`)?.textContent;
+    expect(marker(0)).toBe('▶');
+    expect(marker(3)).toBe('*');
+    v.update({ GridRow: 1, GridEdit: 'edit' });
+    expect(v.el.querySelector('td[data-r="0"][data-c="0"]')).toBe(originalCell);
+    expect(marker(0)).toBe('');
+    expect(marker(1)).toBe('✎');
+    expect(v.el.querySelector('.dg-cell')?.textContent).toBe('Bob');
+    v.update({ GridRow: 3, GridEdit: 'add' });
+    expect(marker(1)).toBe('');
+    expect(marker(3)).toBe('✎');
+    v.update({ GridRow: 2, GridEdit: '' });
+    expect(marker(2)).toBe('▶');
+    expect(marker(3)).toBe('*');
+  });
   test('design mode textbox not focusable', () => {
     const v = renderControl(txt({}), 'design', none);
     expect(v.inputEl!.tabIndex).toBe(-1);

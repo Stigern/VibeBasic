@@ -61,17 +61,54 @@ export function dataGrid(c: Ctx): Renderer {
   let root: HTMLElement;
   let editing: { row: number; col: number; input: HTMLInputElement; original: string } | null = null;
   let selectedRow: number | null = null;
+  let rowCount = 0;
+  let recordRows: HTMLTableRowElement[] = [];
+  let current: HTMLTableRowElement | undefined;
+  let currentCell: HTMLTableCellElement | undefined;
+  let picked: HTMLTableRowElement | undefined;
   const run = c.mode === 'run';
   const cols = (): string[][] => {
     const l = c.list('GridCols').map(splitFields);
     return l.length || run ? l : [['', '1215', '3', '0'], ['', '1215', '3', '0']];   // the designer shows two empty columns
   };
-  const rows = (): string[][] => c.list('GridRows').map(splitFields);
   const align = (a: string, text: string): string => (a === '0' ? 'left' : a === '1' ? 'right' : a === '2' ? 'center' : text !== '' && !isNaN(Number(text)) ? 'right' : 'left');
+
+  /** A move touches only the old and new cursor/selection elements. */
+  function paintCursor(): void {
+    if (editing) return;
+    const row = run ? recordRows[c.num('GridRow')] : undefined;
+    const selectors = c.bool('RecordSelectors');
+    if (row !== current) {
+      current?.classList.remove('cur');
+      if (selectors && current) current.cells[0].textContent = current === recordRows[rowCount] ? '*' : '';
+      row?.classList.add('cur');
+      current = row;
+    }
+    if (selectors && row) {
+      const mark = c.str('GridEdit') ? '✎' : '▶';
+      if (row.cells[0].textContent !== mark) row.cells[0].textContent = mark;
+    }
+    const col = c.num('GridCol');
+    const cell = col >= 0 ? row?.cells[col + Number(selectors)] : undefined;
+    if (cell !== currentCell) {
+      currentCell?.classList.remove('dg-cell');
+      cell?.classList.add('dg-cell');
+      currentCell = cell;
+    }
+    const selected = selectedRow === null ? undefined : recordRows[selectedRow];
+    if (selected !== picked) {
+      picked?.classList.remove('picked');
+      selected?.classList.add('picked');
+      picked = selected;
+    }
+  }
 
   function paint(): void {
     if (editing) return;   // painted again when the edit ends
-    const cs = cols(), rs = rows(), cur = run ? c.num('GridRow') : -1, curCol = c.num('GridCol'), mode = c.str('GridEdit');
+    const cs = cols(), rs = c.list('GridRows');
+    rowCount = rs.length;
+    recordRows = [];
+    current = currentCell = picked = undefined;
     const sel = c.bool('RecordSelectors'), addRow = c.bool('AllowAddNew');
     const table = h('table', { class: 'dg-table' });
     const width = (w: string) => `${Math.max(0, twipsToPx(Number(w) || 0))}px`;
@@ -80,38 +117,39 @@ export function dataGrid(c: Ctx): Renderer {
       table.append(h('tr', { class: 'dg-head' }, ...(sel ? [h('th', { class: 'dg-sel' })] : []),
         ...cs.map((col, i) => h('th', { dataset: { c: String(i) } }, col[0] ?? ''))));
     }
-    const line = (r: number, cells: string[], isNew: boolean): HTMLElement => {
-      const mark = r === cur ? (mode !== '' ? '✎' : '▶') : isNew ? '*' : '';
-      const tr = h('tr', { class: `${r === cur ? 'cur' : ''}${r === selectedRow ? ' picked' : ''}`.trim(), dataset: { r: String(r) } });
-      if (sel) tr.append(h('td', { class: 'dg-sel', dataset: { r: String(r), sel: '1' } }, mark));
+    const line = (r: number, cells: string[], isNew: boolean): void => {
+      const tr = h('tr', { dataset: { r: String(r) } });
+      if (sel) tr.append(h('td', { class: 'dg-sel', dataset: { r: String(r), sel: '1' } }, isNew ? '*' : ''));
       cs.forEach((col, i) => {
         const t = cells[i] ?? '';
-        tr.append(h('td', { class: r === cur && i === curCol ? 'dg-cell' : '', dataset: { r: String(r), c: String(i), ...(isNew ? { add: '1' } : {}) }, style: { textAlign: align(col[2] ?? '3', t) } }, t));
+        tr.append(h('td', { dataset: { r: String(r), c: String(i), ...(isNew ? { add: '1' } : {}) }, style: { textAlign: align(col[2] ?? '3', t) } }, t));
       });
-      return tr;
+      recordRows.push(tr);
+      table.append(tr);
     };
-    rs.forEach((cells, r) => table.append(line(r, cells, false)));
-    if (addRow) table.append(line(rs.length, [], true));
+    rs.forEach((cells, r) => line(r, splitFields(cells), false));
+    if (addRow) line(rowCount, [], true);
     const caption = c.str('Caption');
     root.replaceChildren(...(caption ? [h('div', { class: 'dg-caption' }, caption)] : []), table);
+    paintCursor();
   }
 
   function move(row: number, col: number): void {
     c.props.GridRow = row;
     c.props.GridCol = col;
-    paint();
+    paintCursor();
     c.fire('vbuseraction', { verb: 'cell', row, col });
   }
 
   function startEdit(row: number, col: number, initial?: string): void {
-    const cs = cols(), n = rows().length;
+    const cs = cols(), n = rowCount;
     if (!run || editing || col < 0 || col >= cs.length || root.getAttribute('aria-disabled') === 'true') return;
     const isNew = row === n;
     if (isNew ? !c.bool('AllowAddNew') : !c.bool('AllowUpdate') || row < 0 || row > n) return;
     if (cs[col][3] === '1') return;   // Locked
-    const td = root.querySelector<HTMLElement>(`td[data-r="${row}"][data-c="${col}"]`);
+    const td = recordRows[row]?.cells[col + Number(c.bool('RecordSelectors'))];
     if (!td) return;
-    const original = isNew ? '' : rows()[row]?.[col] ?? '';
+    const original = td.textContent ?? '';
     const input = h('input', { type: 'text', class: 'dg-editor', spellcheck: false, autocomplete: 'off' }) as HTMLInputElement;
     input.value = initial ?? original;
     td.replaceChildren(input);
@@ -159,7 +197,7 @@ export function dataGrid(c: Ctx): Renderer {
       });
       root.addEventListener('keydown', e => {
         if (editing || root.getAttribute('aria-disabled') === 'true') return;
-        const row = c.num('GridRow'), col = c.num('GridCol'), n = rows().length, nc = cols().length;
+        const row = c.num('GridRow'), col = c.num('GridCol'), n = rowCount, nc = c.list('GridCols').length;
         const go = (r: number, k: number) => { e.preventDefault(); selectedRow = null; move(Math.max(0, Math.min(r, n - 1)), Math.max(0, Math.min(k, nc - 1))); };
         switch (e.key) {
           case 'ArrowDown': go(row + 1, col); return;
@@ -175,7 +213,8 @@ export function dataGrid(c: Ctx): Renderer {
       });
     },
     patch(k) {
-      if (k === null || ['GridCols', 'GridRows', 'GridRow', 'GridCol', 'GridEdit', 'ColumnHeaders', 'RecordSelectors', 'AllowAddNew', 'Caption'].some(n => k.has(n))) paint();
+      if (k === null || ['GridCols', 'GridRows', 'ColumnHeaders', 'RecordSelectors', 'AllowAddNew', 'Caption'].some(n => k.has(n))) paint();
+      else if (['GridRow', 'GridCol', 'GridEdit'].some(n => k.has(n))) paintCursor();
       if (k === null || k.has('BorderStyle')) c.el.classList.toggle('vb-bordered', c.num('BorderStyle') === 1);
     },
     bg: () => null,

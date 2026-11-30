@@ -586,8 +586,10 @@ export class RecordsetObject implements VBObject {
       const row = this.current();
       const changed = entries.filter(([i, v]) => !sameDb(row.values[i], v));
       if (changed.length) {
-        await this.conn.execute(`UPDATE ${t} SET ${changed.map(([i]) => `${quoteIdent(this.columns[i].target!)} = ?`).join(', ')} WHERE rowid = ?`,
+        const result = await this.conn.query(`UPDATE ${t} SET ${changed.map(([i]) => `${quoteIdent(this.columns[i].target!)} = ?`).join(', ')} WHERE rowid = ? RETURNING rowid`,
           [...changed.map(([, v]) => v), row.rowid]);
+        // SQLite aliases an INTEGER PRIMARY KEY to rowid, so editing that field can move the row.
+        if (result.rows.length) row.rowid = Number(result.rows[0][0]);
         row.values = await this.refetch(row.rowid!, row.values);
       }
       this.lastModified = row.bm;

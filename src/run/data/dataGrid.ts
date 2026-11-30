@@ -223,10 +223,25 @@ export class DataGridControl implements RichControl {
     const lastRow: VBValue = rs.hasCurrent ? rs.bookmarkAt(rs.position) : Null, lastCol = this.col;
     const newCol = Math.max(0, Math.min(col, this.cols.length - 1));
     let moved = false;
-    if (row >= 0 && row < rs.recordCount && (row !== rs.position || rs.mode === 2)) { await rs.move('to', row); moved = rs.position === row; }
+    if (row >= 0 && row < rs.recordCount && (row !== rs.position || !rs.hasCurrent || rs.mode === 2)) {
+      await rs.move('to', row);
+      moved = rs.hasCurrent && rs.position === row && rs.mode !== 2;
+    }
     this.col = newCol;
     this.h.send(this.cursor());
     if (moved || newCol !== lastCol) await this.h.raise('RowColChange', [new VBRef(lastRow), new VBRef(lastCol)]);
+  }
+
+  private isCurrentRecord(rs: RecordsetObject, bookmark: number): boolean {
+    return bookmark !== 0 && this.rs() === rs && rs.hasCurrent && rs.mode !== 2 && rs.bookmarkAt(rs.position) === bookmark;
+  }
+
+  private async editRow(row: number, col: number, text: string): Promise<void> {
+    const rs = this.rs();
+    if (!rs) return;
+    const bookmark = rs.bookmarkAt(row);
+    await this.goTo(row, col);
+    if (this.isCurrentRecord(rs, bookmark)) await this.editCell(col, text);
   }
 
   /** A new value for column `i` of the current record (an edited cell, Columns(i).Value = x): BeforeColUpdate (Cancel),
@@ -266,10 +281,12 @@ export class DataGridControl implements RichControl {
   private async deleteRow(row: number): Promise<void> {
     const rs = this.rs();
     if (!rs || this.h.props.AllowDelete !== true || row < 0 || row >= rs.recordCount) return;
-    if (row !== rs.position) await rs.move('to', row);
+    const bookmark = rs.bookmarkAt(row);
+    if (!this.isCurrentRecord(rs, bookmark)) await rs.move('to', row);
+    if (!this.isCurrentRecord(rs, bookmark)) return;
     const cancel = new VBRef(0);
     await this.h.raise('BeforeDelete', [cancel]);
-    if (toBool(cancel.value)) return;
+    if (toBool(cancel.value) || !this.isCurrentRecord(rs, bookmark)) return;
     await rs.remove();
     if (rs.recordCount) await rs.move('to', Math.min(row, rs.recordCount - 1));
     await this.h.raise('AfterDelete', []);
@@ -283,7 +300,7 @@ export class DataGridControl implements RichControl {
     let work: Promise<void>;
     switch (a.verb) {
       case 'cell': work = this.goTo(row, col < 0 ? this.col : col); break;
-      case 'edit': work = this.goTo(row, col).then(() => this.editCell(col, String(a.text ?? ''))); break;
+      case 'edit': work = this.editRow(row, col, String(a.text ?? '')); break;
       case 'add': work = this.addRow(col, String(a.text ?? '')); break;
       case 'delete': work = this.deleteRow(row); break;
       case 'head': work = this.h.raise('HeadClick', [new VBRef(col)]); break;

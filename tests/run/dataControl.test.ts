@@ -89,14 +89,13 @@ Private Sub Data1_Validate(Action As Integer, Save As Integer)
 End Sub`, [DATA, ['TextBox', 'Text1', { DataSource: 'Data1', DataField: 'Name' }], ['CheckBox', 'Check1', { DataSource: 'Data1', DataField: 'Member' }]]);
   expect(out).toEqual(['show Ann 1 False']);
   const input = el('Text1').querySelector('input')!;
-  input.value = 'Anna';
+  input.value = "Anna O'Neil";
   input.dispatchEvent(new Event('input', { bubbles: true }));
   el('Data1').querySelector<HTMLElement>('[data-nav="next"]')!.click();
   await settle();
   expect(out).toContain('validate 3 -1 True');
   expect(out[out.length - 1]).toBe('show Bob 0 False');
-  expect(db.db('/app/people.db').prepare('SELECT Name FROM People WHERE ID = 1').get()).toEqual({ Name: 'Anna' });
-  expect(db.calls.some(c => c.startsWith('exec UPDATE "People" SET "Name" = ? WHERE rowid = ? ["Anna",1]'))).toBe(true);
+  expect(db.db('/app/people.db').prepare('SELECT Name FROM People WHERE ID = 1').get()).toEqual({ Name: "Anna O'Neil" });
 });
 
 test('AddNew + Update (DAO and through a bound control), Edit, Delete, FindFirst, Database.Execute; rs!Name', async () => {
@@ -211,6 +210,31 @@ End Sub`, [['Adodc', 'Adodc1', { ConnectionString: 'Data Source=people.db', Reco
   expect(out[out.length - 1]).toBe('after 2 26');
   expect(db.db('/app/people.db').prepare('SELECT Age FROM People WHERE Name = \'Cid\'').get()).toEqual({ Age: 26 });
   expect(grid.querySelector('td[data-r="2"][data-c="2"]')!.textContent).toBe('26');
+});
+
+test.each(['edit', 'delete'])('DataGrid cancels a row %s when the data source vetoes the move', async action => {
+  const { db, el } = await run(`
+Private Sub Adodc1_WillMove(ByVal adReason As ADODB.EventReasonEnum, adStatus As ADODB.EventStatusEnum, ByVal pRecordset As ADODB.Recordset)
+  adStatus = adStatusCancel
+End Sub`, [
+    ['Adodc', 'Adodc1', { ConnectionString: 'Data Source=people.db', RecordSource: 'People' }],
+    ['DataGrid', 'DataGrid1', { DataSource: 'Adodc1', AllowDelete: true }],
+  ]);
+  const grid = el('DataGrid1');
+  if (action === 'edit') {
+    grid.querySelector('td[data-r="1"][data-c="1"]')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    const editor = grid.querySelector<HTMLInputElement>('input.dg-editor')!;
+    editor.value = 'Changed';
+    editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  } else {
+    grid.querySelector<HTMLElement>('td[data-r="1"][data-sel]')!.click();
+    await settle();
+    grid.querySelector('.vb-dg')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true }));
+  }
+  await settle();
+  expect(db.db('/app/people.db').prepare('SELECT Name FROM People ORDER BY ID').all()).toEqual([
+    { Name: 'Ann' }, { Name: 'Bob' }, { Name: 'Cid' },
+  ]);
 });
 
 test('DataCombo: the list from RowSource, BoundText from the bound field, a pick is saved to the DataField', async () => {
