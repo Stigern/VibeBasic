@@ -21,6 +21,69 @@ class LoggingFs extends MemoryFs {
 }
 
 describe('FileIO robustness', () => {
+  test('an opening Input reserves its number and path until the read finishes', async () => {
+    const fs = new LoggingFs();
+    fs.writeFile('/app/input.txt', 'original');
+    fs.writeFile('/app/other.txt', 'preserve me');
+    const io = new FileIO(() => fs, '/app', types);
+    const read = fs.fioRead.bind(fs);
+    let release!: () => void;
+    let reading!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    const started = new Promise<void>(r => { reading = r; });
+    fs.fioRead = async (...args) => { reading(); await gate; return read(...args); };
+
+    const pending = io.open('input.txt', 'input', '', 1);
+    await started;
+    try {
+      await expect(io.open('other.txt', 'output', '', 1)).rejects.toEqual(err(55));
+      await expect(io.open('input.txt', 'output', '', 2)).rejects.toEqual(err(55));
+      expect(io.freeFile(0)).toBe(2);
+      expect(fs.readFile('/app/other.txt')).toBe('preserve me');
+    } finally {
+      release();
+      await pending;
+      await io.closeAll();
+    }
+    expect(fs.openCount).toBe(0);
+  });
+
+  test('an output being closed keeps its path reserved while buffered writes finish', async () => {
+    const fs = new LoggingFs();
+    fs.mkdirs('/app');
+    const io = new FileIO(() => fs, '/app', types);
+    const write = fs.fioWrite.bind(fs);
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    fs.fioWrite = async (...args) => { await gate; return write(...args); };
+    await io.open('output.txt', 'output', '', 1);
+    io.writeText(1, 'last write', 10);
+    const closing = io.close([1]);
+    try {
+      await expect(io.open('output.txt', 'output', '', 2)).rejects.toEqual(err(55));
+    } finally {
+      release();
+      await closing;
+      await io.closeAll();
+    }
+    expect(fs.readFile('/app/output.txt')).toBe('last write');
+  });
+
+  test('Dir returns sorted names, resets its cursor on a new search and reports exhaustion once', async () => {
+    const fs = new LoggingFs();
+    fs.writeFile('/app/z.txt', '');
+    fs.writeFile('/app/a.txt', '');
+    fs.writeFile('/app/b.bas', '');
+    const io = new FileIO(() => fs, '/app', types);
+    await expect(io.dir('*.txt', 0)).resolves.toBe('a.txt');
+    await expect(io.dir('*.bas', 0)).resolves.toBe('b.bas');
+    await expect(io.dir(undefined, 0)).resolves.toBe('');
+    await expect(io.dir(undefined, 0)).rejects.toEqual(err(5));
+    await expect(io.dir('*.txt', 0)).resolves.toBe('a.txt');
+    await expect(io.dir(undefined, 0)).resolves.toBe('z.txt');
+    await expect(io.dir(undefined, 0)).resolves.toBe('');
+  });
+
   test('an Input file bigger than one chunk is read in chunks, none over READ_CHUNK', async () => {
     const fs = new LoggingFs();
     const n = READ_CHUNK * 2 + 5;
@@ -86,5 +149,39 @@ describe('FileIO robustness', () => {
     expect(fs.log).toEqual(['close 1', 'reset']);
     expect(fs.readFile('/app/a.txt')).toBe('hello');
     await second.closeAll();
+  });
+
+  test('a restarted program waits for an old in-flight Open before truncating the same output', async () => {
+    const fs = new LoggingFs();
+    fs.mkdirs('/app');
+    let opening!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(r => { opening = r; });
+    const gate = new Promise<void>(r => { release = r; });
+    const open = fs.fioOpen.bind(fs);
+    fs.fioOpen = async (...args) => {
+      if (!fs.log.includes('first open')) {
+        fs.log.push('first open');
+        opening();
+        await gate;
+      }
+      return open(...args);
+    };
+    const first = new FileIO(() => fs, '/app', types);
+    const old = expect(first.open('output.txt', 'output', '', 1)).rejects.toEqual(err(52));
+    await started;
+    await first.closeAll();
+    const second = new FileIO(() => fs, '/app', types);
+    const next = second.open('output.txt', 'output', '', 1);
+    try {
+      await new Promise(r => setTimeout(r, 0));
+      expect(fs.log).toEqual(['reset', 'first open']);
+    } finally {
+      release();
+      await old;
+      await next;
+      await second.closeAll();
+    }
+    expect(fs.log).toEqual(['reset', 'first open', 'close 1', 'reset', 'close 2']);
   });
 });

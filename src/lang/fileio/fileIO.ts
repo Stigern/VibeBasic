@@ -33,7 +33,6 @@ export const vbDirectory = 16;
 
 interface OpenFile {
   num: number;
-  path: string;
   mode: FileMode;
   id: number;
   recLen: number;
@@ -55,6 +54,14 @@ interface OpenFile {
   eof: boolean;
 }
 
+interface FileSlot {
+  path: string;
+  mode: FileMode;
+  file?: OpenFile;
+  opening?: Promise<void>;
+  closing?: Promise<void>;
+}
+
 /** `*` and `?` in the last part of a path; `*.*` is every name (Windows). */
 export function wildcardMatcher(mask: string): (name: string) => boolean {
   if (mask === '*.*' || mask === '*') return () => true;
@@ -69,13 +76,14 @@ const isRoot = (p: string): boolean => (winPaths() ? winIsRoot(p) : p === '/');
 const byName = (a: string, b: string): number => (a.toLowerCase() < b.toLowerCase() ? -1 : a.toLowerCase() > b.toLowerCase() ? 1 : 0);
 
 export class FileIO {
-  private readonly files = new Map<number, OpenFile>();
+  // Keep numbers and paths reserved through the backend open and close, including text reads and buffered writes.
+  private readonly files = new Map<number, FileSlot>();
   /** CurDir: a full path. */
   curDir: string;
   /** Windows: the current folder of each drive other than CurDir's (by letter), as ChDir left it. */
   private readonly driveDirs = new Map<string, string>();
   /** What `Dir()` without arguments returns next; null before the first Dir(path) and after the last name. */
-  private dirNames: string[] | null = null;
+  private dirNames: ArrayIterator<string> | null = null;
   /** closeAll ran: the program has ended. */
   private ended = false;
   /** Files left open by an earlier run are closed (once, before this program's first Open). */
@@ -142,7 +150,7 @@ export class FileIO {
 
   /** The open file `num`: 52 when the number is out of range or not open. */
   private file(num: number): OpenFile {
-    const f = Number.isInteger(num) ? this.files.get(num) : undefined;
+    const f = Number.isInteger(num) ? this.files.get(num)?.file : undefined;
     if (!f) throw new VBRuntimeError(52);
     return f;
   }
@@ -172,7 +180,7 @@ export class FileIO {
   async openStream(path: string, mode: 'input' | 'output' | 'append'): Promise<number> {
     const num = MAX_FILE + ++this.streams;
     await this.openNum(path, mode, '', num);
-    const f = this.files.get(num)!;
+    const f = this.file(num);
     if (f.reader) { this.inputs.set(num, f.reader); await this.closeFile(f); }
     return num;
   }
@@ -189,7 +197,7 @@ export class FileIO {
   /** A TextStream's Close. */
   async closeStream(num: number): Promise<void> {
     this.inputs.delete(num);
-    const f = this.files.get(num);
+    const f = this.files.get(num)?.file;
     if (f) await this.closeFile(f);
   }
 
@@ -203,7 +211,7 @@ export class FileIO {
     return this.call(a => a.listDir(p), 76);
   }
 
-  private async openNum(path: string, mode: FileMode, access: FileAccess, num: number, recLen?: number): Promise<void> {
+  private openNum(path: string, mode: FileMode, access: FileAccess, num: number, recLen?: number): Promise<void> {
     if (this.files.has(num)) throw new VBRuntimeError(55);
     if (recLen !== undefined && (!Number.isInteger(recLen) || recLen < 1 || recLen > 32767)) throw new VBRuntimeError(5);
     const full = this.resolve(path);
@@ -214,25 +222,35 @@ export class FileIO {
     }
     if (this.ended) throw new VBRuntimeError(52);
     const api = this.api();
-    await (this.reset ??= lastClose.then(() => api.fioReset?.()).catch(() => {}));
-    const { id, len } = await this.call(a => a.fioOpen(full, mode, access));
-    // the program ended while the file was opening (closeAll has run): nobody would close it
-    if (this.ended) { void api.fioClose(id).catch(() => {}); throw new VBRuntimeError(52); }
-    if (this.files.has(num)) { void api.fioClose(id).catch(() => {}); throw new VBRuntimeError(55); }
-    const f: OpenFile = {
-      num, path: full, mode, id, recLen: recLen ?? 128, len, pending: '', wpos: mode === 'append' ? len : 0,
-      writing: Promise.resolve(), column: 0, pos: 0, lastRec: 0, eof: false,
-    };
-    if (mode === 'input') {
+    const slot: FileSlot = { path: full, mode };
+    this.files.set(num, slot);
+    const ready = this.reset ??= lastClose.then(() => api.fioReset?.()).catch(() => {});
+    slot.opening = (async () => {
+      let handle: number | undefined;
       try {
-        f.reader = new TextReader(decodeText(len > 0 ? await this.readBytes(id, 0, len) : new Uint8Array(0)));
+        await ready;
+        if (this.ended) throw new VBRuntimeError(52);
+        const { id, len } = await this.call(a => a.fioOpen(full, mode, access));
+        handle = id;
+        if (this.ended) throw new VBRuntimeError(52);
+        const f: OpenFile = {
+          num, mode, id, recLen: recLen ?? 128, len, pending: '', wpos: mode === 'append' ? len : 0,
+          writing: Promise.resolve(), column: 0, pos: 0, lastRec: 0, eof: false,
+        };
+        if (mode === 'input') {
+          f.reader = new TextReader(decodeText(len > 0 ? await this.readBytes(id, 0, len) : new Uint8Array(0)));
+          if (this.ended) throw new VBRuntimeError(52);
+        }
+        slot.file = f;
       } catch (e) {
-        void api.fioClose(id).catch(() => {});
+        if (handle !== undefined) await api.fioClose(handle).catch(() => {});
+        this.files.delete(num);
         throw e;
+      } finally {
+        slot.opening = undefined;
       }
-      if (this.ended) { void api.fioClose(id).catch(() => {}); throw new VBRuntimeError(52); }
-    }
-    this.files.set(num, f);
+    })();
+    return slot.opening;
   }
 
   /** Starts writing the buffered text (in order after earlier writes). */
@@ -258,20 +276,26 @@ export class FileIO {
     });
   }
 
-  private async closeFile(f: OpenFile): Promise<void> {
-    this.files.delete(f.num);
-    try {
-      await this.flush(f);
-    } finally {
-      await this.api().fioClose(f.id).catch(() => {});
-    }
+  private closeFile(f: OpenFile): Promise<void> {
+    const slot = this.files.get(f.num);
+    if (slot?.file !== f) return Promise.resolve();
+    slot.file = undefined;
+    slot.closing = (async () => {
+      try {
+        await this.flush(f);
+      } finally {
+        try { await this.getApi()?.fioClose(f.id).catch(() => {}); }
+        finally { this.files.delete(f.num); }
+      }
+    })();
+    return slot.closing;
   }
 
   /** Close #1, #2 (an unopened number is ignored, as in VB6); `null` closes every file. */
   async close(nums: number[] | null): Promise<void> {
-    const list = nums === null ? [...this.files.values()].filter(f => f.num <= MAX_FILE) : nums.map(n => {
+    const list = nums === null ? [...this.files].filter(([n]) => n <= MAX_FILE).map(([, slot]) => slot.file) : nums.map(n => {
       if (!Number.isInteger(n) || n < 1 || n > MAX_FILE) throw new VBRuntimeError(52);
-      return this.files.get(n);
+      return this.files.get(n)?.file;
     });
     let first: unknown;
     for (const f of list) {
@@ -283,12 +307,14 @@ export class FileIO {
 
   /** The end of the program: every file is written and closed. */
   closeAll(): Promise<void> {
-    const list = [...this.files.values()];
     this.ended = true;
-    this.files.clear();
+    this.inputs.clear();
     this.dirNames = null;
-    const done = Promise.all(list.map(f => this.flush(f).catch(() => {}).then(() => this.getApi()?.fioClose(f.id)).catch(() => {}))).then(() => {});
-    lastClose = lastClose.then(() => done);
+    const slots = [...this.files.values()];
+    const done = Promise.all(slots.map(slot => (slot.file ? this.closeFile(slot.file) : slot.closing)?.catch(() => {}))).then(() => {});
+    // The next program must wait for late opens to finish cleaning up before resetting the backend handles.
+    const opening = Promise.all(slots.map(slot => slot.opening?.catch(() => {})));
+    lastClose = Promise.all([lastClose, done, opening]).then(() => {});
     return done;
   }
 
@@ -456,11 +482,11 @@ export class FileIO {
   async dir(path: string | undefined, attr: number): Promise<string> {
     if (path === undefined) {
       if (this.dirNames === null) throw new VBRuntimeError(5);
-      const next = this.dirNames.shift();
-      if (next === undefined) { this.dirNames = null; return ''; }
-      return next;
+      const next = this.dirNames.next();
+      if (next.done) { this.dirNames = null; return ''; }
+      return next.value;
     }
-    if (attr & 8) { this.dirNames = []; return ''; }   // vbVolume: no volume label (a Mac volume has none)
+    if (attr & 8) { this.dirNames = ([] as string[]).values(); return ''; }   // vbVolume: no volume label (a Mac volume has none)
     const raw = path === '' ? '*' : path;
     const full = this.resolve(raw);
     let names: string[];
@@ -471,7 +497,7 @@ export class FileIO {
       const shown = st && (!st.hidden || attr & 2) && (!st.isDir || attr & vbDirectory);
       names = shown ? [nameOf(full)] : [];
     }
-    this.dirNames = names;
+    this.dirNames = names.values();
     return this.dir(undefined, 0);
   }
 
