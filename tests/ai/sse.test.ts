@@ -1,25 +1,21 @@
 // @vitest-environment jsdom
 import { afterEach, expect, test, vi } from 'vitest';
-import { parseSseChunk, readSseEvent, type AiUsage } from '../../src/ai/sse';
+import { SseParser, readSseEvent, type AiUsage } from '../../src/ai/sse';
 import { BrowserBackend } from '../../src/backend/browserBackend';
 
 afterEach(() => { vi.unstubAllGlobals(); });
 
-test('parseSseChunk: several events in one chunk, the unfinished rest is returned', () => {
-  const r = parseSseChunk(': ping\n\ndata: {"a":1}\n\ndata: {"b":2}\r\n\r\ndata: [DO');
-  expect(r.events).toEqual(['{"a":1}', '{"b":2}']);
-  expect(r.rest).toBe('data: [DO');
-  const r2 = parseSseChunk(r.rest + 'NE]\n\n');
-  expect(r2).toEqual({ events: ['[DONE]'], rest: '' });
+test('SseParser parses complete events and keeps the unfinished event for the next chunk', () => {
+  const parser = new SseParser();
+  expect(parser.push(': ping\n\ndata: {"a":1}\n\ndata: {"b":2}\r\n\r\ndata: [DO')).toEqual(['{"a":1}', '{"b":2}']);
+  expect(parser.push('NE]\n\n')).toEqual(['[DONE]']);
 });
 
-test('parseSseChunk: lines split mid-way and multi-line data', () => {
-  let r = parseSseChunk('data: {"x"');
-  expect(r.events).toEqual([]);
-  r = parseSseChunk(r.rest + ':1}\n');
-  expect(r.events).toEqual([]);
-  r = parseSseChunk(r.rest + '\ndata: a\ndata: b\n\n');
-  expect(r.events).toEqual(['{"x":1}', 'a\nb']);
+test('SseParser handles multiline data and lines split across chunks', () => {
+  const parser = new SseParser();
+  expect(parser.push('data: {"x"')).toEqual([]);
+  expect(parser.push(':1}\n')).toEqual([]);
+  expect(parser.push('\ndata: a\ndata: b\n\n')).toEqual(['{"x":1}', 'a\nb']);
 });
 
 test('readSseEvent: reasoning, reasoning_content, content, finish, done, error', () => {
@@ -45,6 +41,43 @@ test('BrowserBackend streams deltas and returns the accumulated answer', async (
   expect(r).toBe('Hello');
   expect(got).toEqual([['reasoning', 'think'], ['content', 'Hello']]);
   expect(JSON.parse((f.mock.calls[0] as any)[1].body).stream).toBe(true);
+});
+
+test('BrowserBackend delivers AI events separated by CR alone', async () => {
+  const first = 'data: {"choices":[{"delta":{"content":"hello "}}]}\r\r';
+  const last = 'data: {"choices":[{"delta":{"content":"world"},"finish_reason":"stop"}]}\r\r';
+  vi.stubGlobal('fetch', vi.fn(async () => sseResponse([first, last, 'data: [DONE]\r\r'])));
+  const deltas: string[] = [];
+  const reply = await new BrowserBackend().aiChat('http://h/v1', '', 'x', [], undefined, { onDelta: (_, text) => deltas.push(text) });
+  expect(reply).toBe('hello world');
+  expect(deltas).toEqual(['hello ', 'world']);
+});
+
+test('BrowserBackend reads a multiline event across chunks split inside CRLF', async () => {
+  const chunks = [
+    '\uFEFFdata: {"choices": [\r',
+    '\ndata: {"delta":{"content":"Hello"},\r',
+    'data: "finish_reason":"stop"}]}\r',
+    '\r',
+    '\ndata: [DONE]\r\r',
+  ];
+  vi.stubGlobal('fetch', vi.fn(async () => sseResponse(chunks)));
+  await expect(new BrowserBackend().aiChat('http://h/v1', '', 'x', [], undefined, { onDelta() {} })).resolves.toBe('Hello');
+});
+
+test('BrowserBackend closes an open response body when the provider sends an SSE error', async () => {
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(d({ error: { message: 'provider stopped' } })));
+    },
+    cancel() { cancelled = true; },
+  });
+  vi.stubGlobal('fetch', vi.fn(async () => new Response(body, { headers: { 'content-type': 'text/event-stream' } })));
+  const pending = new BrowserBackend().aiChat('http://h/v1', '', 'x', [], undefined, { onDelta() {} });
+  await expect(pending).rejects.toThrow('provider stopped');
+  expect(cancelled).toBe(true);
+  expect(body.locked).toBe(false);
 });
 
 test('BrowserBackend: abort rejects with "cancelled"; JSON reply still works', async () => {

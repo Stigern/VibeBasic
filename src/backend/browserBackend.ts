@@ -2,7 +2,7 @@ import type { Backend, MakeAppOptions, CommEvent, CommLines, SysInfoData, DbExec
 import { guessPlatform, type Platform } from '../platform';
 import type { AiModel, ChatMessage } from '../ai/types';
 import type { LanNetwork, LanServer, LanScanRequest, LanScanOptions } from '../ai/lanTypes';
-import { AI_CUT_OFF, AI_EMPTY_ANSWER, AI_TOOL_CALLS, AI_INTERRUPTED, readToolCalls, readSseEvent, parseSseChunk, readUsage, type AiChatOptions } from '../ai/sse';
+import { AI_CUT_OFF, AI_EMPTY_ANSWER, AI_TOOL_CALLS, AI_INTERRUPTED, readToolCalls, readSseEvent, SseParser, readUsage, type AiChatOptions } from '../ai/sse';
 import { redactUrl } from '../ai/aiLog';
 import { MemoryFs } from '../lang/fileio/memoryFs';
 import type { FileAccess, FileMode, FileStat } from '../lang/fileio/fsApi';
@@ -102,6 +102,7 @@ async function aiStream(baseUrl: string, apiKey: string, body: string, opts: AiC
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   const touch = () => { clearTimeout(idleTimer); idleTimer = setTimeout(() => stop('idle'), STREAM_IDLE_SECS * 1000); };
   const totalTimer = setTimeout(() => stop('total'), STREAM_TOTAL_SECS * 1000);
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
     touch();
     const res = await fetch(url, { method: 'POST', headers, body, signal: ctrl.signal });
@@ -114,9 +115,10 @@ async function aiStream(baseUrl: string, apiKey: string, body: string, opts: AiC
       return jsonAnswer(v, opts);
     }
     if (!res.body) throw new Error(AI_UNREADABLE);
-    const reader = res.body.getReader();
+    reader = res.body.getReader();
     const decoder = new TextDecoder();
-    let buf = '', content = '', reasoning = '', finish: string | undefined;
+    const parser = new SseParser();
+    let content = '', reasoning = '', finish: string | undefined;
     let done = false, tools = false;
     const handle = (payload: string) => {
       const ev = readSseEvent(payload);
@@ -136,12 +138,9 @@ async function aiStream(baseUrl: string, apiKey: string, body: string, opts: AiC
       const { value, done: eof } = await reader.read().catch(() => { throw new Error(finish === 'length' ? AI_CUT_OFF : AI_INTERRUPTED); });
       touch();
       if (eof) break;
-      const parsed = parseSseChunk(buf + decoder.decode(value, { stream: true }));
-      buf = parsed.rest;
-      for (const p of parsed.events) { handle(p); if (done) break; }
+      for (const p of parser.push(decoder.decode(value, { stream: true }))) { handle(p); if (done) break; }
     }
-    if (!done) for (const p of parseSseChunk(buf + '\n\n').events) handle(p);
-    else void reader.cancel().catch(() => {});
+    if (!done) for (const p of parser.finish()) handle(p);
     return answerText(content, reasoning, finish, tools);
   } catch (e) {
     if (reason === 'cancel') throw new Error('cancelled');
@@ -155,6 +154,10 @@ async function aiStream(baseUrl: string, apiKey: string, body: string, opts: AiC
     opts.signal?.removeEventListener('abort', onAbort);
     clearTimeout(idleTimer);
     clearTimeout(totalTimer);
+    if (reader) {
+      void reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
   }
 }
 

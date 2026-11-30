@@ -49,23 +49,34 @@ export function readUsage(v: any): AiUsage | undefined {
   };
 }
 
-/**
- * Splits `buffer` into the `data` payloads of its complete events (blank-line terminated) and the unfinished rest,
- * which the caller prepends to the next chunk. Comment lines (":") and other fields are ignored.
- */
-export function parseSseChunk(buffer: string): { events: string[]; rest: string } {
-  const text = buffer.replace(/\r\n/g, '\n');
-  const blocks = text.split('\n\n');
-  const rest = blocks.pop() ?? '';
-  const events: string[] = [];
-  for (const block of blocks) {
-    const data: string[] = [];
-    for (const line of block.split('\n')) {
-      if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+/** Splits decoded text into blank-line-delimited data payloads, retaining an unfinished event between chunks. */
+export class SseParser {
+  private rest = '';
+  private trailingCr = false;
+
+  push(chunk: string): string[] {
+    if (!chunk) return [];
+    // A single CR already ended the line even if its optional LF arrives in the next chunk.
+    const start = this.trailingCr && chunk.startsWith('\n') ? 1 : 0;
+    this.trailingCr = chunk.endsWith('\r');
+    const blocks = (this.rest + chunk.slice(start).replace(/\r\n?/g, '\n')).split('\n\n');
+    this.rest = blocks.pop() ?? '';
+    const events: string[] = [];
+    for (const block of blocks) {
+      const data: string[] = [];
+      for (const line of block.split('\n')) {
+        if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+      }
+      if (data.length) events.push(data.join('\n'));
     }
-    if (data.length) events.push(data.join('\n'));
+    return events;
   }
-  return { events, rest };
+
+  /** Some providers close the response after a final event without a blank line. */
+  finish(): string[] {
+    this.trailingCr = false;
+    return this.push('\n\n');
+  }
 }
 
 export const SSE_DONE = '[DONE]';
