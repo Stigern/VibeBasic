@@ -15,6 +15,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,6 +32,8 @@ pub const MAX_BYTES: usize = 256 * 1024 * 1024;
 
 struct Db {
   conn: Mutex<Connection>,
+  /// A caller waiting for the connection lock may still hold a reference after close or reset.
+  closed: AtomicBool,
   /// ADO BeginTrans levels open on `conn` (nested ones are savepoints). Only used under the `conn` lock.
   depth: Mutex<u32>,
   /// Stops the statement running on `conn` from any thread (db_close, db_reset).
@@ -151,7 +154,12 @@ impl Databases {
     let mut g = self.0.lock().unwrap();
     g.next += 1;
     let id = g.next;
-    g.conns.insert(id, Arc::new(Db { conn: Mutex::new(conn), depth: Mutex::new(0), interrupt }));
+    g.conns.insert(id, Arc::new(Db {
+      conn: Mutex::new(conn),
+      closed: AtomicBool::new(false),
+      depth: Mutex::new(0),
+      interrupt,
+    }));
     Ok(id)
   }
 
@@ -161,8 +169,12 @@ impl Databases {
   }
 
   fn with_depth<T>(&self, id: u32, f: impl FnOnce(&Connection, &mut u32) -> Result<T, String>) -> Result<T, String> {
-    let db = self.0.lock().unwrap().conns.get(&id).cloned().ok_or_else(|| err(3420, "Object invalid or no longer set."))?;
+    let invalid = || err(3420, "Object invalid or no longer set.");
+    let db = self.0.lock().unwrap().conns.get(&id).cloned().ok_or_else(invalid)?;
     let c = db.conn.lock().unwrap_or_else(|p| p.into_inner());
+    if db.closed.load(Ordering::Acquire) {
+      return Err(invalid());
+    }
     let mut depth = db.depth.lock().unwrap_or_else(|p| p.into_inner());
     // the program's own SQL may have ended the transaction (COMMIT / ROLLBACK)
     if c.is_autocommit() {
@@ -207,8 +219,9 @@ impl Databases {
   fn query_limited(&self, id: u32, sql: &str, params: &[Value], max_rows: usize, max_bytes: usize) -> Result<QueryResult, String> {
     self.with(id, |c| {
       let mut st = c.prepare(sql).map_err(|e| sql_err(&e))?;
-      let columns: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
-      let types: Vec<String> = st.columns().iter().map(|col| col.decl_type().unwrap_or("").to_string()).collect();
+      let (columns, types): (Vec<_>, Vec<_>) = st.columns()
+        .map(|col| (col.name().to_string(), col.decl_type().unwrap_or("").to_string()))
+        .unzip();
       let n = columns.len();
       let args: Vec<SqlValue> = params.iter().map(to_sql).collect();
       let mut rows = st.query(rusqlite::params_from_iter(args.iter())).map_err(|e| sql_err(&e))?;
@@ -256,7 +269,7 @@ impl Databases {
 
   /// The connection is closed once a query still running on it (interrupted here) has stopped.
   pub fn close(&self, id: u32) {
-    let db = self.0.lock().unwrap().conns.remove(&id);
+    let db = self.0.lock().unwrap().conns.remove(&id).inspect(|db| db.closed.store(true, Ordering::Release));
     if let Some(db) = db {
       db.interrupt.interrupt();
     }
@@ -264,7 +277,10 @@ impl Databases {
 
   /// Every connection: running queries are interrupted, and nothing waits for them.
   pub fn reset(&self) {
-    let all: Vec<Arc<Db>> = self.0.lock().unwrap().conns.drain().map(|(_, d)| d).collect();
+    let all: Vec<Arc<Db>> = self.0.lock().unwrap().conns.drain().map(|(_, db)| {
+      db.closed.store(true, Ordering::Release);
+      db
+    }).collect();
     for db in &all {
       db.interrupt.interrupt();
     }
@@ -416,6 +432,40 @@ mod tests {
     let blob = "SELECT zeroblob(1000) FROM (WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 100) SELECT x FROM n)";
     assert!(dbs.query_limited(id, blob, &[], MAX_ROWS, 50_000).unwrap_err().starts_with("7|"));
     assert_eq!(dbs.query_limited(id, blob, &[], MAX_ROWS, 200_000).unwrap().rows.len(), 100);
+  }
+
+  #[test]
+  fn close_and_reset_reject_writes_waiting_for_a_connection() {
+    for reset in [false, true] {
+      let dir = tempfile::tempdir().unwrap();
+      let path = dir.path().join("t.db");
+      let path = path.to_str().unwrap();
+      let dbs = Databases::default();
+      let id = dbs.open(path).unwrap();
+      dbs.execute(id, "CREATE TABLE T (x)", &[]).unwrap();
+
+      let db = dbs.0.lock().unwrap().conns.get(&id).unwrap().clone();
+      let connection = db.conn.lock().unwrap();
+      let d = dbs.clone();
+      let write = std::thread::spawn(move || d.execute(id, "INSERT INTO T VALUES (1)", &[]));
+      // Wait until the writer has looked up the connection and is blocked on its lock.
+      let deadline = std::time::Instant::now() + Duration::from_secs(5);
+      while Arc::strong_count(&db) < 3 {
+        assert!(std::time::Instant::now() < deadline, "write did not reach the connection");
+        std::thread::yield_now();
+      }
+      if reset {
+        dbs.reset();
+      } else {
+        dbs.close(id);
+      }
+      drop(connection);
+      let result = write.join().unwrap();
+
+      let reopened = dbs.open(path).unwrap();
+      assert!(dbs.query(reopened, "SELECT * FROM T", &[]).unwrap().rows.is_empty(), "queued write ran after close (reset={reset})");
+      assert!(result.unwrap_err().starts_with("3420|"));
+    }
   }
 
   /// H2: reset does not wait for a query that never ends; it interrupts it, and the next run can open databases at once.

@@ -250,7 +250,7 @@ mod tests {
     assert_eq!(found.models, vec!["qwen"]);
     assert_eq!(found.kind, "vLLM");
     assert!(!found.requires_key);
-    models.assert_hits(1);
+    models.assert_calls(1);
   }
 
   #[tokio::test]
@@ -258,13 +258,13 @@ mod tests {
     let server = MockServer::start();
     let authorized = server.mock(|when, then| { when.path("/v1/models").header("authorization", "Bearer secret"); then.status(200).json_body(serde_json::json!({"data":[{"id":"private-model"}]})); });
     let found = identify(&client(), Ipv4Addr::LOCALHOST, server.port(), Some("secret")).await.unwrap();
-    assert_eq!(found.models, vec!["private-model"]); authorized.assert_hits(1);
+    assert_eq!(found.models, vec!["private-model"]); authorized.assert_calls(1);
     assert!(identify(&client(), Ipv4Addr::LOCALHOST, server.port(), None).await.is_none());
     let server = MockServer::start();
     let redirect = server.mock(|when, then| { when.path("/v1/models"); then.status(302).header("location", "/private"); });
     let destination = server.mock(|when, then| { when.path("/private"); then.status(200).json_body(serde_json::json!({"data":[]})); });
     assert!(identify(&client(), Ipv4Addr::LOCALHOST, server.port(), Some("secret")).await.is_none());
-    redirect.assert_hits(1); destination.assert_hits(0);
+    redirect.assert_calls(1); destination.assert_calls(0);
     let server = MockServer::start();
     server.mock(|when, then| { when.path("/v1/models"); then.status(401).header("www-authenticate", "Bearer").json_body(serde_json::json!({"error":"key required"})); });
     assert!(identify(&client(), Ipv4Addr::LOCALHOST, server.port(), None).await.unwrap().requires_key);

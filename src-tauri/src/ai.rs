@@ -271,41 +271,66 @@ pub async fn chat(
 /// get back the `data` payload of every completed event. Comments (`:` lines) and other fields are ignored.
 #[derive(Default)]
 pub struct SseParser {
+  /// The unfinished line from previous chunks.
   buf: Vec<u8>,
-  /// How much of `buf` is already known to hold no newline (so a long line is not rescanned on every chunk).
-  scanned: usize,
-  /// A line grew past MAX_SSE_LINE_BYTES without a newline.
+  /// A preceding CR already ended the line. Discard its LF if present, even in the next chunk.
+  skip_lf: bool,
+  seen_line: bool,
   overflow: bool,
-  data: Vec<String>,
+  data: String,
 }
 
 impl SseParser {
   fn line(&mut self, raw: &[u8], out: &mut Vec<String>) {
+    let raw = if std::mem::replace(&mut self.seen_line, true) {
+      raw
+    } else {
+      raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw)
+    };
     let line = String::from_utf8_lossy(raw);
-    let line = line.trim_end_matches('\r');
     if line.is_empty() {
-      if !self.data.is_empty() {
-        out.push(self.data.join("\n"));
-        self.data.clear();
+      if self.data.pop().is_some() {
+        out.push(std::mem::take(&mut self.data));
       }
     } else if let Some(rest) = line.strip_prefix("data:") {
-      self.data.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+      let text = rest.strip_prefix(' ').unwrap_or(rest);
+      self.data.reserve(text.len() + 1);
+      self.data.push_str(text);
+      self.data.push('\n');
     }
   }
 
   pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
-    self.buf.extend_from_slice(bytes);
     let mut out = Vec::new();
-    while let Some(i) = self.buf[self.scanned..].iter().position(|&b| b == b'\n') {
-      let raw: Vec<u8> = self.buf.drain(..=self.scanned + i).collect();
-      self.scanned = 0;
-      self.line(&raw[..raw.len() - 1], &mut out);
+    if self.overflow {
+      return out;
     }
-    self.scanned = self.buf.len();
-    if self.buf.len() > MAX_SSE_LINE_BYTES {
-      self.overflow = true;
-      self.buf.clear();
-      self.scanned = 0;
+    for segment in bytes.split_inclusive(|b| matches!(b, b'\r' | b'\n')) {
+      if std::mem::take(&mut self.skip_lf) && segment == b"\n" {
+        continue;
+      }
+      let (&last, prefix) = segment.split_last().unwrap();
+      let ended = matches!(last, b'\r' | b'\n');
+      let raw = if ended { prefix } else { segment };
+      if self.buf.len() + raw.len() > MAX_SSE_LINE_BYTES {
+        self.overflow = true;
+        self.buf.clear();
+        break;
+      }
+      if !ended {
+        self.buf.extend_from_slice(raw);
+        break;
+      }
+      self.skip_lf = last == b'\r';
+      if self.buf.is_empty() {
+        self.line(raw, &mut out);
+      } else {
+        let mut line = std::mem::take(&mut self.buf);
+        line.extend_from_slice(raw);
+        self.line(&line, &mut out);
+        line.clear();
+        self.buf = line;
+      }
     }
     out
   }
@@ -737,7 +762,7 @@ mod tests {
   async fn chat_returns_content() {
     let server = MockServer::start();
     let m = server.mock(|when, then| {
-      when.method(POST).path("/v1/chat/completions").json_body_partial(r#"{"model":"qwen","stream":false}"#);
+      when.method(POST).path("/v1/chat/completions").json_body_includes(r#"{"model":"qwen","stream":false}"#);
       then.status(200).json_body(json!({"choices":[{"message":{"content":"hei"},"finish_reason":"stop"}]}));
     });
     let r = chat(&server.url("/v1"), &None, "qwen", &msgs(), &None, &NONE).await;
@@ -749,7 +774,7 @@ mod tests {
   async fn reasoning_effort_in_body_only_when_set() {
     let server = MockServer::start();
     let with = server.mock(|when, then| {
-      when.method(POST).path("/v1/chat/completions").json_body_partial(r#"{"chat_template_kwargs":{"reasoning_effort":"low"}}"#);
+      when.method(POST).path("/v1/chat/completions").json_body_includes(r#"{"chat_template_kwargs":{"reasoning_effort":"low"}}"#);
       then.status(200).json_body(json!({"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}));
     });
     assert_eq!(chat(&server.url("/v1"), &None, "m", &msgs(), &Some("low".into()), &NONE).await.unwrap(), "ok");
@@ -757,7 +782,7 @@ mod tests {
 
     let server2 = MockServer::start();
     let without = server2.mock(|when, then| {
-      when.method(POST).path("/v1/chat/completions").body_contains("chat_template_kwargs");
+      when.method(POST).path("/v1/chat/completions").body_includes("chat_template_kwargs");
       then.status(200).json_body(json!({"choices":[{"message":{"content":"x"},"finish_reason":"stop"}]}));
     });
     let any = server2.mock(|when, then| {
@@ -766,8 +791,8 @@ mod tests {
     });
     assert_eq!(chat(&server2.url("/v1"), &None, "m", &msgs(), &None, &NONE).await.unwrap(), "ok");
     assert_eq!(chat(&server2.url("/v1"), &None, "m", &msgs(), &Some("  ".into()), &NONE).await.unwrap(), "ok");
-    without.assert_hits(0);
-    any.assert_hits(2);
+    without.assert_calls(0);
+    any.assert_calls(2);
   }
 
   #[test]
@@ -801,11 +826,11 @@ mod tests {
     let want = json!({"response_format": rf, "max_tokens": 8192}).to_string();
     let server = MockServer::start();
     let plain = server.mock(|when, then| {
-      when.method(POST).path("/v1/chat/completions").json_body_partial(want.clone()).json_body_partial(r#"{"stream":false}"#);
+      when.method(POST).path("/v1/chat/completions").json_body_includes(want.clone()).json_body_includes(r#"{"stream":false}"#);
       then.status(200).json_body(json!({"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}));
     });
     let streamed = server.mock(|when, then| {
-      when.method(POST).path("/v1/chat/completions").json_body_partial(want.clone()).json_body_partial(r#"{"stream":true}"#);
+      when.method(POST).path("/v1/chat/completions").json_body_includes(want.clone()).json_body_includes(r#"{"stream":true}"#);
       then.status(200).header("content-type", "text/event-stream").body(sse(&[&delta("content", "ok"), &stop(), "data: [DONE]\n\n"]));
     });
     assert_eq!(chat(&server.url("/v1"), &None, "m", &msgs(), &None, &extra).await.unwrap(), "ok");
@@ -852,7 +877,7 @@ mod tests {
     });
     assert_eq!(chat(&server2.url("/v1"), &Some(String::new()), "m", &msgs(), &None, &NONE).await.unwrap(), "ok");
     any.assert();
-    auth.assert_hits(0);
+    auth.assert_calls(0);
   }
 
   #[tokio::test]
@@ -900,7 +925,7 @@ mod tests {
   async fn reasoning_effort_400_keeps_the_supported_levels() {
     let server = MockServer::start();
     server.mock(|when, then| {
-      when.method(POST).path("/v1/chat/completions").json_body_partial(r#"{"chat_template_kwargs":{"reasoning_effort":"high"}}"#);
+      when.method(POST).path("/v1/chat/completions").json_body_includes(r#"{"chat_template_kwargs":{"reasoning_effort":"high"}}"#);
       then.status(400).json_body(json!({"error":{"message":"Unexpected reasoning effort high. Supported types are xhigh (default), medium, and low.","type":"BadRequestError","code":400}}));
     });
     let want = "The AI server answered 400 Bad Request: Unexpected reasoning effort high. Supported types are xhigh (default), medium, and low.";
@@ -988,6 +1013,24 @@ mod tests {
     assert_eq!(p.finish(), vec!["{\"t\":\"\u{f8}\"}"]);
   }
 
+  #[test]
+  fn sse_parser_handles_cr_line_endings_and_split_crlf() {
+    let mut p = SseParser::default();
+    assert!(p.push(b"data: first\r").is_empty());
+    assert_eq!(p.push(b"\r"), vec!["first"]);
+    assert!(p.push(b"\ndata: second\r").is_empty());
+    assert!(p.push(b"\ndata: third\n").is_empty());
+    assert_eq!(p.push(b"\n"), vec!["second\nthird"]);
+  }
+
+  #[test]
+  fn sse_parser_ignores_a_split_utf8_bom_before_the_first_event() {
+    let mut p = SseParser::default();
+    assert!(p.push(b"\xef\xbb").is_empty());
+    assert_eq!(p.push(b"\xbfdata: first\n\n"), vec!["first"]);
+    assert_eq!(p.push(b"data: \xef\xbb\xbfsecond\n\n"), vec!["\u{feff}second"]);
+  }
+
   fn no_usage(_: Usage) {}
 
   fn stop() -> String { format!("data: {}\n\n", json!({"choices":[{"delta":{},"finish_reason":"stop"}]})) }
@@ -1010,7 +1053,7 @@ mod tests {
     ]);
     let server = MockServer::start();
     let m = server.mock(|when, then| {
-      when.method(POST).path("/v1/chat/completions").json_body_partial(r#"{"stream":true}"#);
+      when.method(POST).path("/v1/chat/completions").json_body_includes(r#"{"stream":true}"#);
       then.status(200).header("content-type", "text/event-stream").body(body);
     });
     let (got, cb) = collect();
@@ -1031,7 +1074,7 @@ mod tests {
     assert_eq!(read_usage(&json!({"choices":[{"delta":{}}],"usage":null})), None);
     let server = MockServer::start();
     let m = server.mock(|when, then| {
-      when.method(POST).path("/v1/chat/completions").json_body_partial(r#"{"stream_options":{"include_usage":true}}"#);
+      when.method(POST).path("/v1/chat/completions").json_body_includes(r#"{"stream_options":{"include_usage":true}}"#);
       then.status(200).header("content-type", "text/event-stream")
         .body(sse(&[&delta("content", "ok"), &stop(), &format!("data: {usage}\n\n"), "data: [DONE]\n\n"]));
     });
@@ -1077,7 +1120,7 @@ mod tests {
 
     let server2 = MockServer::start();
     let m = server2.mock(|when, then| {
-      when.method(POST).path("/v1/chat/completions").json_body_partial(r#"{"stream":true}"#);
+      when.method(POST).path("/v1/chat/completions").json_body_includes(r#"{"stream":true}"#);
       then.status(200).json_body(json!({"choices":[{"message":{"content":"plain"},"finish_reason":"stop"}]}));
     });
     let (got2, cb2) = collect();
@@ -1113,7 +1156,7 @@ mod tests {
     let tool = json!({"index":0,"id":"call1","type":"function","function":{"name":"lookup","arguments":"{}"}});
     let m = server.mock(|when, then| {
       when.method(POST).path("/v1/chat/completions").header("x-client-request-id", "client1")
-        .json_body_partial(r#"{"tools":[{"type":"function"}],"tool_choice":"auto"}"#);
+        .json_body_includes(r#"{"tools":[{"type":"function"}],"tool_choice":"auto"}"#);
       then.status(200).header("content-type", "text/event-stream").header("x-request-id", "server1")
         .body(format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
           json!({"choices":[{"delta":{"tool_calls":[tool]},"finish_reason":"tool_calls"}]}),
@@ -1128,7 +1171,7 @@ mod tests {
       &|v| events.lock().unwrap().push(v), &|v| tools.lock().unwrap().push(v),
       Duration::from_secs(10), Duration::from_secs(60)).await.unwrap_err();
     assert!(e.contains("requested tool calls"));
-    m.assert_hits(1);
+    m.assert_calls(1);
     let events = events.lock().unwrap();
     assert!(events.iter().any(|v| v["http_status"] == 200 && v["request_id"] == "server1"));
     assert!(events.iter().any(|v| v["finish_reason"] == "tool_calls"));
@@ -1266,7 +1309,7 @@ mod tests {
   async fn length_keeps_usage_and_is_not_retried() {
     let server = MockServer::start();
     let m = server.mock(|when, then| {
-      when.method(POST).path("/v1/chat/completions").json_body_partial(r#"{"max_tokens":8}"#);
+      when.method(POST).path("/v1/chat/completions").json_body_includes(r#"{"max_tokens":8}"#);
       then.status(200).header("content-type", "text/event-stream").body(format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
         json!({"choices":[{"delta":{"reasoning":"private"},"finish_reason":"length"}]}),
         json!({"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":8,"completion_tokens_details":{"reasoning_tokens":8}}})));
@@ -1277,7 +1320,7 @@ mod tests {
       &|_, _| {}, &|u| usage.lock().unwrap().push(u)).await;
     assert!(result.unwrap_err().contains("output budget"));
     assert_eq!(usage.lock().unwrap()[0].reasoning_tokens, Some(8));
-    m.assert_hits(1);
+    m.assert_calls(1);
   }
 
   #[tokio::test]

@@ -49,18 +49,25 @@ pub async fn read_binary_file(path: String) -> Result<tauri::ipc::Response, Stri
 /// Skriver via en midlertidig fil i samme mappe og `rename`, så en krasj ikke ødelegger filen.
 pub fn write_text(path: &str, text: &str) -> Result<(), String> {
   let target = Path::new(path);
-  let file_name = target
-    .file_name()
-    .ok_or_else(|| format!("{}: not a file path", path))?
-    .to_string_lossy()
-    .to_string();
-  // a temp file of its own for each write: two saves of one file at once must not share one
+  let file_name = target.file_name().ok_or_else(|| format!("{}: not a file path", path))?;
+  // An independent name keeps the temporary file short even when the project name is near the filesystem limit.
   static SEQ: AtomicU64 = AtomicU64::new(0);
-  let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-  let tmp: PathBuf = target.with_file_name(format!(".{}.{}.{}.tmp", file_name, std::process::id(), seq));
-  let result = std::fs::File::create(&tmp)
-    .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.sync_all()))   // on disk before it replaces the file
-    .and_then(|_| std::fs::rename(&tmp, target));
+  let (tmp, mut file) = loop {
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".vibebasic-save.{}.{seq}.tmp", std::process::id());
+    if file_name.eq_ignore_ascii_case(&tmp_name) {
+      continue;
+    }
+    let tmp = target.with_file_name(tmp_name);
+    match std::fs::File::create_new(&tmp) {
+      Ok(file) => break (tmp, file),
+      Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+      Err(e) => return Err(err(path, e)),
+    }
+  };
+  let result = file.write_all(text.as_bytes()).and_then(|_| file.sync_all());
+  drop(file);
+  let result = result.and_then(|_| std::fs::rename(&tmp, target));
   if let Err(e) = result {
     let _ = std::fs::remove_file(&tmp);
     return Err(err(path, e));
@@ -97,8 +104,11 @@ pub struct DirListing {
   pub hidden_dirs: Vec<String>,
 }
 
-fn sort_names(v: &mut [String]) {
-  v.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+fn sort_by_name<T>(entries: &mut [T], name: impl Fn(&T) -> &str) {
+  entries.sort_by_cached_key(|entry| {
+    let name = name(entry);
+    (name.to_lowercase(), name.to_owned())
+  });
 }
 
 /// "/" (the startup disk, named after the entry that points back to it when there is one) and every other folder in
@@ -120,7 +130,7 @@ fn volumes_in(volume_dirs: &[PathBuf]) -> Vec<Volume> {
       }
     }
   }
-  others.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
+  sort_by_name(&mut others, |volume| &volume.name);
   let mut out = vec![Volume { name: root_name, path: "/".to_string() }];
   out.extend(others);
   out
@@ -232,9 +242,9 @@ pub fn list(path: &str) -> Result<DirListing, String> {
       files.push(FileEntry { hidden: is_hidden(&name, attrs()), name });
     }
   }
-  sort_names(&mut dirs);
-  sort_names(&mut hidden_dirs);
-  files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
+  sort_by_name(&mut dirs, String::as_str);
+  sort_by_name(&mut hidden_dirs, String::as_str);
+  sort_by_name(&mut files, |file| &file.name);
   Ok(DirListing { dirs, files, hidden_dirs })
 }
 
@@ -288,6 +298,19 @@ mod tests {
     assert_eq!(read_text(&path).unwrap(), "two");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     std::fs::remove_dir_all(dir).ok();
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn saves_projects_with_long_valid_filenames() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("{}.vbb", "a".repeat(250)));
+    std::fs::write(&path, "old project").unwrap();
+
+    write_text(path.to_str().unwrap(), "updated project").unwrap();
+
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "updated project");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
   }
 
   #[test]
@@ -359,9 +382,10 @@ mod tests {
   fn linux_volumes_come_from_several_folders() {
     let (media, mnt) = (unique_dir("media"), unique_dir("mnt"));
     std::fs::create_dir(media.join("USB STICK")).unwrap();
+    std::fs::create_dir(media.join("BACKUP")).unwrap();
     std::fs::create_dir(mnt.join("backup")).unwrap();
     let names: Vec<String> = volumes_in(&[media.clone(), mnt.clone()]).into_iter().map(|v| v.name).collect();
-    assert_eq!(names, ["/", "backup", "USB STICK"]);
+    assert_eq!(names, ["/", "BACKUP", "backup", "USB STICK"]);
     std::fs::remove_dir_all(media).ok();
     std::fs::remove_dir_all(mnt).ok();
   }
