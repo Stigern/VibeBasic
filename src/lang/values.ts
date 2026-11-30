@@ -505,7 +505,14 @@ function parseNumber(text: string): number | undefined {
  */
 export function parseNumberText(text: string): number | undefined {
   const n = parseNumber(text);
-  if (n !== undefined || !/[,$()]|[+-]\s*$/.test(text)) return n;
+  if (n !== undefined) return n;
+  const normalized = decoratedNumber(text);
+  return normalized === undefined ? undefined : Number(normalized);
+}
+
+/** Removes currency, grouping and sign decorations without rounding the digits. */
+function decoratedNumber(text: string): string | undefined {
+  if (!/[,$()]|[+-]\s*$/.test(text)) return undefined;
   let s = text.trim();
   let neg = false;
   if (s.startsWith('(') && s.endsWith(')')) { neg = true; s = s.slice(1, -1).trim(); }
@@ -513,8 +520,8 @@ export function parseNumberText(text: string): number | undefined {
   if (!m) return undefined;
   const [, sign1, cur1, sign2, digits, exp, cur2, sign3] = m;
   if ((cur1 && cur2) || [sign1, sign2, sign3].filter(Boolean).length > 1 || (neg && (sign1 || sign2 || sign3))) return undefined;
-  const v = Number(digits.replace(/,/g, '') + (exp === undefined ? '' : `e${exp}`));
-  return neg || sign1 === '-' || sign2 === '-' || sign3 === '-' ? -v : v;
+  const sign = neg || sign1 === '-' || sign2 === '-' || sign3 === '-' ? '-' : '';
+  return sign + digits.replace(/,/g, '') + (exp === undefined ? '' : `e${exp}`);
 }
 
 /** Follow an object's default member to a plain value; Nothing is error 91. */
@@ -549,8 +556,10 @@ export function toDecimal(v: VBValue): VBDecimal {
   v = resolve(v);
   if (v instanceof VBDecimal) return v;
   if (typeof v === 'string') {
-    const d = parseNumber(v) === undefined ? undefined : decFromText(v);
-    return d ?? decFromNumber(toNumber(v));   // &HFF, 1,000, $5 ...: through the number
+    const direct = decFromText(v);
+    if (direct !== undefined) return direct;
+    const normalized = decoratedNumber(v);
+    if (normalized !== undefined) return decFromText(normalized)!;
   }
   return decFromNumber(toNumber(v));
 }

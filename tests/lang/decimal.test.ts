@@ -29,6 +29,23 @@ test('decimal core: exact text, rounding, limits', () => {
   expect(decFromText('abc')).toBeUndefined();
 });
 
+test('CDec preserves precision in decorated numeric text', async () => {
+  expect(await run(`Debug.Print CStr(CDec("$12,345,678,901,234,567,890.25"))
+Debug.Print CStr(CDec("(12,345,678,901,234,567,890.25)"))
+Debug.Print CStr(CDec("1,234,567,890,123,456,789.025E1-"))`)).toEqual([
+    '12345678901234567890.25', '-12345678901234567890.25', '-12345678901234567890.25',
+  ]);
+});
+
+test('CDec reports overflow for exponents beyond the Decimal range', async () => {
+  const exponent = '9'.repeat(310);
+  expect(await run(`On Error Resume Next
+Debug.Print CDec("1E${exponent}")
+Debug.Print Err.Number
+Debug.Print CStr(CDec("1E-${exponent}"))
+Debug.Print CStr(CDec("0E${exponent}"))`)).toEqual([' 6 ', '0', '0']);
+});
+
 test('CDec keeps its digits through arithmetic, printing, Format and files', async () => {
   expect(await run(`Dim v, w
 v = CDec("12345678901234567890.25")

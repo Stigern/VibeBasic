@@ -6,6 +6,7 @@ import { VBRuntimeError } from './errors';
 
 const MAX = 2n ** 96n - 1n;
 const MAX_SCALE = 28;
+const MAX_DIGITS = 29;
 const pow10 = (n: number): bigint => 10n ** BigInt(n);
 const abs = (n: bigint): bigint => (n < 0n ? -n : n);
 
@@ -44,9 +45,15 @@ export function decFromText(text: string): VBDecimal | undefined {
   const t = /^\s*([+-])?(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?\s*$/.exec(text);
   if (!t || (t[2] === '' && (t[3] ?? '') === '')) return undefined;
   const frac = t[3] ?? '';
-  let m = BigInt((t[2] || '0') + frac);
-  if (t[1] === '-') m = -m;
+  const digits = (t[2] + frac).replace(/^0+/, '');
+  if (digits === '') return new VBDecimal(0n, 0);
   let s = frac.length - Number(t[4] ?? 0);
+  // Check the decimal point before constructing powers of ten. Leave the
+  // boundary digits for make() to round and compare with the exact limit.
+  if (digits.length - s > MAX_DIGITS) throw new VBRuntimeError(6);
+  if (s > digits.length + MAX_SCALE) return new VBDecimal(0n, 0);
+  let m = BigInt(digits);
+  if (t[1] === '-') m = -m;
   if (s < 0) { m *= pow10(-s); s = 0; }
   return make(m, s);
 }
