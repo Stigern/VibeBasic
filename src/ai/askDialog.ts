@@ -111,8 +111,8 @@ async function waitForReply(doc: Document, model: string, start: Start, log: Str
  * A modal "Connecting..." dialog with Cancel that covers the time before the first waiting dialog (finding what the server can
  * do, making the form picture), so the IDE cannot be used meanwhile. `close` takes it away; `result` says how it went.
  */
-interface Hold { result: Promise<'cancel' | 'closed'>; cancelled(): boolean; close(): void }
-function holdDialog(doc: Document, label: string): Hold {
+export interface Hold { result: Promise<'cancel' | 'closed'>; cancelled(): boolean; close(): void }
+export function holdDialog(doc: Document, label: string): Hold {
   let closing = false, wasCancelled = false;
   const content = h('div', { style: 'min-width:420px' }, h('div', { class: 'ai-wait-label' }, label));
   const result = showDialog98(doc, { title: TITLE, content, buttons: [{ label: 'Cancel', value: 'cancel', cancel: true }] })
@@ -133,15 +133,17 @@ async function exclusive(ide: IdeState, task: () => Promise<void>): Promise<void
   try { await task(); } finally { ide.setBusy(false); }
 }
 
-/** `o.prompt`: asks for the request instead of the plain prompt dialog (the AI Wizard's dialog); null cancels. */
+/** `o.prompt`: asks for the request instead of the plain prompt dialog (the AI Wizard's dialog); null cancels.
+ *  `o.afterApply`: runs, still as part of this request, once a form-mode proposal was applied (the wizard's run and fix). */
+export interface AskAiOptions { prompt?: () => Promise<string | null>; afterApply?: (itemId: string, settings: AiSettings) => Promise<void> }
 export function askAi(ide: IdeState, backend: Backend, ui: { codeWindowFor(itemId: string): CodeWindow | null }, doc: Document = document,
-  o: { prompt?: () => Promise<string | null> } = {}): Promise<void> {
+  o: AskAiOptions = {}): Promise<void> {
   if (ide.mode !== 'design') return Promise.resolve();
   return exclusive(ide, () => askAiNow(ide, backend, ui, doc, o));
 }
 
 async function askAiNow(ide: IdeState, backend: Backend, ui: { codeWindowFor(itemId: string): CodeWindow | null }, doc: Document,
-  o: { prompt?: () => Promise<string | null> }): Promise<void> {
+  o: AskAiOptions): Promise<void> {
   const view = ide.activeView;
   const itemId = view.kind === 'code' ? view.itemId : view.kind === 'designer' ? view.formId : null;
   const item = itemId ? ide.project.forms.find(f => f.id === itemId) ?? ide.project.modules.find(m => m.id === itemId) : undefined;
@@ -176,12 +178,13 @@ async function askAiNow(ide: IdeState, backend: Backend, ui: { codeWindowFor(ite
     // cancelled, or the IDE changed meanwhile (another project, the program started, the code window closed)
     if (!settings || hold.cancelled() || ide.mode !== 'design' || ide.project !== project || (codeMode && ui.codeWindowFor(itemId) !== codeWin)) return;
     if (request) settings = { ...settings, formPicture: request.formPicture || request.references.length ? undefined : 'off' };
-    await converseAbout(ide, backend, doc, { settings, hold, project, itemId, codeMode, codeWin, prompt, request: request ?? undefined });
+    const applied = await converseAbout(ide, backend, doc, { settings, hold, project, itemId, codeMode, codeWin, prompt, request: request ?? undefined });
+    if (applied && !codeMode && o.afterApply && ide.project === project) await o.afterApply(itemId, settings);
   } finally { hold.close(); }
 }
 
 async function converseAbout(ide: IdeState, backend: Backend, doc: Document, o: { settings: AiSettings; hold: Hold; project: IdeState['project']; itemId: string;
-  codeMode: boolean; codeWin: CodeWindow | null; prompt: string; request?: AskRequest }): Promise<void> {
+  codeMode: boolean; codeWin: CodeWindow | null; prompt: string; request?: AskRequest }): Promise<boolean> {
   const { settings, hold, project, itemId, codeMode, codeWin, prompt, request } = o;
 
   // Code mode with a selection: the request is about it, and a bare-body answer replaces exactly it.
@@ -189,15 +192,15 @@ async function converseAbout(ide: IdeState, backend: Backend, doc: Document, o: 
   const selection = sel && sel.text.trim() && (!request || request.scope === 'selection') ? sel : null;
   const opts = { contextTokens: settings.contextTokens, selection: selection?.text };
   const first = (() => { try { return codeMode ? buildCodeRequest(project, itemId, codeWin!.getCursorLine(), prompt, opts) : buildFormRequest(project, itemId, prompt, opts); } catch { return null; } })();
-  if (!first) { await warn(doc, 'Could not build the request.'); return; }
+  if (!first) { await warn(doc, 'Could not build the request.'); return false; }
   if (request) {
     const instructions = requestInstructions(request, listProcedures(codeWin?.getSource() ?? '').find(p => codeWin!.getCursorLine() >= p.line && codeWin!.getCursorLine() <= p.endLine)?.name);
     first[first.length - 1].content += `\n\nRequest options:\n${instructions.join('\n')}`;
     if (request.explain) first[0].content += '\nWhen the request options ask to explain changes, permit up to three sentences outside the code block (code mode), or an optional "explanation" string in the JSON (form mode).';
   }
   const session: AiSession = { ide, backend, settings, doc, hold, request };
-  if (codeMode) await runCodeConversation(session, { first: requestImages(first, request, request?.formPicture), itemId, codeWin: codeWin!, selection, question: questionMode(prompt) });
-  else await runFormConversation(session, { first, itemId });
+  if (codeMode) return runCodeConversation(session, { first: requestImages(first, request, request?.formPicture), itemId, codeWin: codeWin!, selection, question: questionMode(prompt) });
+  return runFormConversation(session, { first, itemId });
 }
 
 /** The AI settings, or null after telling the user to set up the server (and opening Options on the AI tab). */
@@ -405,7 +408,10 @@ function codeExplanation(reply: string): string | undefined {
 /** How a conversation runs: its log mode, its structured output (form mode), whether answers in prose are shown (code mode). */
 interface ConverseOptions<A = unknown> { mode: AiLogMode; structured?: StructuredOutput; answers?: boolean; question?: Question;
   /** A picture for the check-and-fix round (form mode: the proposed form when the layout check found problems), or null. */
-  complaintPicture?: (a: A) => Promise<string | null> }
+  complaintPicture?: (a: A) => Promise<string | null>;
+  /** No preview and no dialogs of its own: a usable proposal is applied at once, anything else ends the conversation.
+   *  `outcome` says how it ended (the AI Wizard's run and fix). */
+  auto?: { outcome?: 'applied' | 'cancel' | 'error' | 'not understood'; message?: string } }
 
 /**
  * The shared flow: send `first`, check the answer (one retry at most), show the preview, and on Change... send the conversation
@@ -637,6 +643,15 @@ async function converse<A extends { notes: string[]; problems: string[] }>(
   /** The proposal on screen in the preview (null until there is one). */
   let shown: Done<A> | null = null;
   let next: Round<A> = await round(first, false, co.mode, co.question);
+  if (co.auto) {
+    const auto = co.auto;
+    if (ide.project !== project || next.kind === 'cancel') { auto.outcome = 'cancel'; return false; }
+    if (next.kind === 'error') { auto.outcome = 'error'; auto.message = next.message; return false; }
+    if (next.kind !== 'done' || !next.result || next.answer) { auto.outcome = 'not understood'; return false; }
+    await apply(next.result);
+    auto.outcome = 'applied';
+    return true;
+  }
   for (;;) {
     if (ide.project !== project) return false;
     if (next.kind === 'error') await warn(doc, next.message);
@@ -664,7 +679,8 @@ async function converse<A extends { notes: string[]; problems: string[] }>(
  * when the request was made), an answer without a procedure heading replaces exactly that. True when a proposal was applied.
  */
 export async function runCodeConversation(s: AiSession, o: { first: ChatMessage[]; itemId: string; codeWin: CodeWindow; beforeApply?: () => Promise<void>; selection?: CodeSelection | null;
-  /** The request asks about the code (the answer is shown as text; see questionMode). */ question?: Question; mode?: AiLogMode }): Promise<boolean> {
+  /** The request asks about the code (the answer is shown as text; see questionMode). */ question?: Question; mode?: AiLogMode;
+  /** Applied without a preview (see ConverseOptions.auto). */ auto?: ConverseOptions['auto'] }): Promise<boolean> {
   const { ide, doc } = s;
   const project = ide.project;
   const win = o.codeWin;
@@ -702,7 +718,7 @@ export async function runCodeConversation(s: AiSession, o: { first: ChatMessage[
       [...a.notes, ...a.problems.filter(p => !isSyntaxProblem(p))], metrics, true, a.problems.filter(isSyntaxProblem),
       { explanation: s.request?.explain ? codeExplanation(reply) : undefined, imageWarnings }),
     async a => { await o.beforeApply?.(); win.applyChange(0, win.getSource().length, a.applied.source); },
-    { mode: o.mode ?? 'code', answers: true, question: o.question });
+    { mode: o.mode ?? 'code', answers: true, question: o.question, auto: o.auto });
 }
 
 /** The most new layout problems one answer is told about. */

@@ -6,6 +6,9 @@ All notable changes to VibeBasic. Format follows Keep a Changelog.
 
 A bug hunt in the AI assistant against a new local model (a vision model on vLLM), with ideas taken from VisualVibe.
 
+### Added
+- AI Wizard: **Try the program and fix run-time errors** (on by default). Once the form is made, the program runs out of sight: a number, nothing and nonsense go into each TextBox, and each CommandButton except Close, Exit and Cancel is clicked. A run-time error goes to the AI the way Ask AI on an error does, with the failing line's values, and the fix is applied without a preview. Then the program is tried again, at most three fixes in all, and Edit > Undo takes all of them back at once. A progress dialog with Cancel shows each step. Files and SaveSetting go to a scratch area in memory and databases to SQLite in memory, never to your disk; MsgBox and InputBox are answered at once, and a program that needs the network, a serial port or the printer is not tried further.
+
 ### Fixed
 - Form mode and the AI Wizard can set a control's font at design time (`FontSize`, `FontBold`, `FontName`, `FontItalic`, or a whole `Font`), as VB6 does in the Properties window. Before, every bold title was dropped as "run time only" and cost a second, slow AI round.
 - An MDI Window menu built from an empty item named like `mnuWindowList` (or with WindowList on a sub-item) puts WindowList on the top-level menu instead of adding an empty item.

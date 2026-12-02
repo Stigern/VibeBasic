@@ -18,3 +18,4 @@
   box-shadow: inset -1px -1px #fff, inset 1px 1px #808080, inset -2px -2px #dfdfdf, inset 2px 2px #0a0a0a; }
 .aiw-copy { display: flex; justify-content: flex-end; margin-top: 6px; }
 .aiw-copy button { min-width: 75px; }
+.aiw-try { margin: 0 2px; }

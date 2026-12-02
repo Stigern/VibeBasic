@@ -81,11 +81,13 @@ export interface WizardChoices {
   help: number;
   /** 0 none, 1 brief, 2 explain all. */
   comments: number;
+  /** Once the form is made: try the program and fix the run-time errors it finds (runAndFix). Not part of the request. */
+  runAndFix: boolean;
 }
 
 export const defaultChoices = (): WizardChoices => ({
   description: '', colours: 'classic', language: 'en', size: 'medium',
-  checked: new Set(WIZARD_OPTIONS.filter(o => o.on).map(o => o.id)), features: 3, help: 1, comments: 1,
+  checked: new Set(WIZARD_OPTIONS.filter(o => o.on).map(o => o.id)), features: 3, help: 1, comments: 1, runAndFix: true,
 });
 
 /** The request: the description, then one instruction per choice (look, scope, the checked options, help, comments). */
@@ -106,8 +108,8 @@ export function wizardPrompt(c: WizardChoices): string {
 let last: WizardChoices | null = null;
 let radioSeq = 0;
 
-/** `copy`: puts the request on the clipboard (Copy). */
-export async function wizardDialog(doc: Document, o: { copy?: (text: string) => Promise<void> } = {}): Promise<string | null> {
+/** `copy`: puts the request on the clipboard (Copy). `onRunAndFix`: told on Create whether "Try the program" is ticked. */
+export async function wizardDialog(doc: Document, o: { copy?: (text: string) => Promise<void>; onRunAndFix?: (on: boolean) => void } = {}): Promise<string | null> {
   const c: WizardChoices = { ...(last ?? defaultChoices()) };
   const checked = new Set(c.checked);
 
@@ -154,6 +156,10 @@ export async function wizardDialog(doc: Document, o: { copy?: (text: string) => 
   const features = slider('Features:', 'Just the basics', 'Everything', 1, 5, c.features);
   const help = slider('Help for the user:', 'None', 'Tooltips + Help', 0, 2, c.help);
   const comments = slider('Code comments:', 'None', 'Explain all', 0, 2, c.comments);
+  const tryIt = check('Try the program and fix run-time errors (up to 3 rounds)', c.runAndFix);
+  tryIt.el.classList.add('aiw-try');
+  tryIt.el.title = 'Once the form is made, the program runs out of sight: numbers, nothing and nonsense go into its text boxes and its buttons are clicked. '
+    + 'A run-time error goes to the AI and its fix is applied. Files go to a scratch area, never to your disk; Undo takes all the fixes back at once.';
 
   // the request as it will be sent
   const preview = h('div', { class: 'aiw-preview', 'aria-live': 'polite' });
@@ -166,6 +172,7 @@ export async function wizardDialog(doc: Document, o: { copy?: (text: string) => 
     size: (sizes.find(x => x.input.checked)?.s.id ?? 'medium') as WizardChoices['size'],
     checked: new Set(checks.filter(x => x.c.input.checked).map(x => x.w.id)),
     features: Number(features.input.value), help: Number(help.input.value), comments: Number(comments.input.value),
+    runAndFix: tryIt.input.checked,
   });
   const update = () => {
     const r = read();
@@ -180,6 +187,7 @@ export async function wizardDialog(doc: Document, o: { copy?: (text: string) => 
         row('Colours:', colours), row('Texts in:', language), row('Form size:', h('span', { class: 'aiw-radios' }, ...sizes.map(x => x.el)))),
       h('fieldset', {}, h('legend', {}, 'Make it better'), h('div', { class: 'aiw-checks' }, ...checks.map(x => x.c.el)))),
     h('fieldset', {}, h('legend', {}, 'How much'), features.el, help.el, comments.el),
+    tryIt.el,
     h('fieldset', {}, h('legend', {}, 'The request the AI gets'), preview, h('div', { class: 'aiw-copy' }, copy)));
   content.addEventListener('input', update);
   content.addEventListener('change', update);
@@ -192,7 +200,7 @@ export async function wizardDialog(doc: Document, o: { copy?: (text: string) => 
     });
     last = read();
     if (v !== 'ok') return null;
-    if (last.description.trim()) return wizardPrompt(last);
+    if (last.description.trim()) { o.onRunAndFix?.(last.runAndFix); return wizardPrompt(last); }
     await messageBox98(doc, { prompt: 'Describe the program first: what it is for and what the user does with it.', title: 'AI Wizard', buttons: 48 });
   }
 }

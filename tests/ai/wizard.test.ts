@@ -70,3 +70,19 @@ test('choosing no example keeps the description the user typed', async () => {
   press('Cancel');
   await result;
 });
+
+test('"Try the program and fix run-time errors" is on by default, kept for next time, and not part of the request', async () => {
+  expect(defaultChoices().runAndFix).toBe(true);
+  const on = vi.fn();
+  const r = wizardDialog(document, { onRunAndFix: on });
+  const box = $<HTMLInputElement>('.aiw-try input');
+  set($<HTMLTextAreaElement>('.aiw-desc'), 'A clock', 'input');
+  box.click();
+  press('Create');
+  expect(await r).not.toMatch(/try|run-time/i);
+  expect(on).toHaveBeenCalledWith(false);
+  const again = wizardDialog(document);
+  expect($<HTMLInputElement>('.aiw-try input').checked).toBe(false);
+  press('Cancel');
+  await again;
+});
