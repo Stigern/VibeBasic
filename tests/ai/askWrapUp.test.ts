@@ -9,7 +9,7 @@ import type { Backend } from '../../src/backend/backend';
 import { IdeState } from '../../src/ide/ideState';
 import { newControl, newProject } from '../../src/model/controls';
 
-type Call = { msgs: ChatMessage[]; level: unknown; opts: AiChatOptions; resolve: (t: string) => void };
+type Call = { msgs: ChatMessage[]; level: unknown; opts: AiChatOptions; resolve: (t: string) => void; reject: (e: Error) => void };
 const fakeBackend = (settings: Record<string, unknown>) => {
   const calls: Call[] = [];
   const b = {
@@ -19,7 +19,7 @@ const fakeBackend = (settings: Record<string, unknown>) => {
     aiChat: vi.fn((_u: string, _k: string, _m: string, msgs: ChatMessage[], level: unknown, opts: AiChatOptions) =>
       new Promise<string>((resolve, reject) => {
         opts.signal?.addEventListener('abort', () => reject(new Error('cancelled')));
-        calls.push({ msgs, level, opts, resolve });
+        calls.push({ msgs, level, opts, resolve, reject });
       })),
   } as unknown as Backend;
   return { b, calls };
@@ -100,4 +100,20 @@ test('a long unfinished answer goes back cut to its start; thinking tags are lef
   expect(kept.length).toBeLessThan(WRAP_UP_KEEP + 100);
   expect(kept).toContain('[... the rest of the unfinished answer is left out ...]');
   expect(wrapUpMessages(asked, '<think>still pondering')).toEqual([...asked, { role: 'user', content: WRAP_UP_NOW }]);
+});
+
+test('Wrap up recalculates the output cap for its new prompt', async () => {
+  const { b, calls } = fakeBackend({ model: 'wrap-context-cap', serverKind: 'vllm', maxTokens: 65536 });
+  const { p } = await start(b);
+  await vi.waitFor(() => expect(calls).toHaveLength(1));
+  calls[0].reject(new Error('The AI server answered 400 Bad Request: max_tokens is too large: 65536. Maximum context is 32768 tokens with 32000 input tokens (65536 > 32768 - 32000).'));
+  await vi.waitFor(() => expect(calls).toHaveLength(2));
+  expect(calls[1].opts.maxTokens).toBe(768);
+  expect(calls[1].msgs).toEqual(calls[0].msgs);
+  btn('Wrap up')!.click();
+  await vi.waitFor(() => expect(calls).toHaveLength(3));
+  expect(calls[2].msgs.at(-1)).toEqual({ role: 'user', content: WRAP_UP_NOW });
+  expect(calls[2].opts.maxTokens).toBe(65536);
+  btn('Cancel')!.click();
+  await p;
 });
