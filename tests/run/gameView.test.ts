@@ -6,7 +6,7 @@ import { newControl, newForm, newProject } from '../../src/model/controls';
 import { KIND, decodeFrame, encodeFrame, frameSceneKey, parseLook, textBox, type GameFrame } from '../../src/model/game';
 import type { Project, PropValue } from '../../src/model/types';
 import { PictureObject } from '../../src/run/objects/appObjects';
-import { GameControl, SpriteObject, frameList, type GameHost } from '../../src/run/objects/gameControl';
+import { GameControl, SpriteObject, collisionSweep, frameList, type GameHost } from '../../src/run/objects/gameControl';
 import { InlineFormHost } from '../../src/run/inlineFormHost';
 import { RunSession } from '../../src/run/session';
 
@@ -224,6 +224,14 @@ describe('GameView engine', () => {
     expect(e.raised.map(([event]) => event)).toEqual(['Tick']);
     const widthReads = widths.reduce((total, width) => total + width.mock.calls.length, 0);
     expect(widthReads).toBeLessThan(500);
+  });
+
+  test('Collision sweep avoids projected pairs for two distant columns of separated sprites', () => {
+    const bounds = Array.from({ length: 100 }, (_, order) => {
+      const x = (order % 2) * 1000000, y = order * 4;
+      return { order, left: x - 1, right: x + 1, top: y - 1, bottom: y + 1, valid: true };
+    });
+    expect(collisionSweep(bounds)).toMatchObject({ start: 'top', pairs: 0 });
   });
 
   test('MoveTo travels at its speed and raises Arrived; Remove takes a sprite out of the frame', async () => {

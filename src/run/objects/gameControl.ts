@@ -251,6 +251,28 @@ function collisionBounds(s: Sprite, order: number) {
   return { order, left, right, top, bottom, valid };
 }
 
+type CollisionBounds = ReturnType<typeof collisionBounds>;
+
+function collisionProjection(bounds: readonly CollisionBounds[], start: 'left' | 'top', end: 'right' | 'bottom') {
+  const list = bounds.slice().sort((a, b) => a[start] - b[start]);
+  const ends = list.map(b => b[end]).sort((a, b) => a - b);
+  let ended = 0, pairs = 0;
+  for (let i = 0; i < list.length; i++) {
+    // Each earlier interval that has yet to end will be examined by this sweep.
+    while (ended < i && ends[ended] < list[i][start]) ended++;
+    pairs += i - ended;
+  }
+  return { list, start, end, pairs };
+}
+
+/** Choose the axis that will visit the fewest pairs, even when sprites are clustered. */
+export function collisionSweep(bounds: readonly CollisionBounds[]) {
+  const horizontal = collisionProjection(bounds, 'left', 'right');
+  if (horizontal.pairs === 0) return horizontal;
+  const vertical = collisionProjection(bounds, 'top', 'bottom');
+  return vertical.pairs < horizontal.pairs ? vertical : horizontal;
+}
+
 interface KeyEdges {
   pressed: Set<number>;
   released: Set<number>;
@@ -424,16 +446,8 @@ export class GameControl implements RichControl {
       if (!this.touchingPairs.has(key)) fresh.push([i, j]);
     };
     const bounds = live.map(collisionBounds);
-    const spatial = bounds.filter(b => b.valid);
-    let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
-    for (const b of spatial) {
-      left = Math.min(left, b.left); right = Math.max(right, b.right);
-      top = Math.min(top, b.top); bottom = Math.max(bottom, b.bottom);
-    }
-    const vertical = bottom - top > right - left;
-    const start = vertical ? 'top' : 'left', end = vertical ? 'bottom' : 'right';
-    const crossStart = vertical ? 'left' : 'top', crossEnd = vertical ? 'right' : 'bottom';
-    spatial.sort((a, b) => a[start] - b[start]);
+    const { list: spatial, start, end } = collisionSweep(bounds.filter(b => b.valid));
+    const crossStart = start === 'top' ? 'left' : 'top', crossEnd = start === 'top' ? 'right' : 'bottom';
     for (let i = 0; i < spatial.length; i++) {
       const a = spatial[i];
       for (let j = i + 1; j < spatial.length; j++) {
