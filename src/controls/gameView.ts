@@ -117,8 +117,8 @@ export function gameView(c: Ctx): Renderer {
       const inside = e.target === canvas;
       if (!acceptsInput() || (!inside && !heldButtons.has(e.button))) return;
       flushMove();
-      heldButtons.delete(e.button);
-      mouse('up', e, inside);
+      const held = heldButtons.delete(e.button);
+      mouse('up', e, inside && held);
     }, true);
     listen(canvas, 'mousemove', e => { if (acceptsInput()) pendingMove = e; });
     listen(canvas, 'contextmenu', e => { if (acceptsInput()) e.preventDefault(); });

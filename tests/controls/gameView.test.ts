@@ -115,6 +115,20 @@ describe('GameView input', () => {
     ]);
   });
 
+  test('reports MouseUp without Click after disabling during a press', () => {
+    const { view, canvas, actions } = renderGame();
+    mouse(canvas, 'mousedown', 0, 20, 30);
+    view.update({ Enabled: false });
+    view.update({ Enabled: true });
+    mouse(canvas, 'mouseup', 0, 22, 33);
+
+    expect(actions).toEqual([
+      { verb: 'mouse', kind: 'down', button: 1, shift: 0, x: 20, y: 30 },
+      { verb: 'blur' },
+      { verb: 'mouse', kind: 'up', button: 1, shift: 0, x: 22, y: 33, click: false },
+    ]);
+  });
+
   test('keeps the click behavior for a release on the canvas', () => {
     const { canvas, actions } = renderGame();
     mouse(canvas, 'mousedown', 0, 20, 30);
