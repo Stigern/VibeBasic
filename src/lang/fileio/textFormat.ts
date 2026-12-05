@@ -18,28 +18,29 @@ export function encode1252(s: string): Uint8Array {
   return out;
 }
 
-/** Windows-1252 text of bytes. */
+/** Windows-1252 text of bytes. Convert bounded blocks in one call, then translate the C1 range. */
 export function decode1252(b: Uint8Array): string {
-  let s = '';
+  const parts: string[] = [];
   for (let i = 0; i < b.length; i += 0x2000) {
-    const part = b.subarray(i, i + 0x2000);
-    let chunk = '';
-    for (const x of part) chunk += x < 0x80 ? String.fromCharCode(x) : chr1252(x);
-    s += chunk;
+    const block: string = Reflect.apply(String.fromCharCode, undefined, b.subarray(i, i + 0x2000));
+    parts.push(block.replace(/[\x80-\x9f]/g, c => chr1252(c.charCodeAt(0))));
   }
-  return s;
+  return parts.join('');
 }
 
+const utf8 = new TextDecoder('utf-8', { fatal: true });
+
 /**
- * Text of a sequential file: UTF-8 when it starts with a UTF-8 BOM or is valid UTF-8 with non-ASCII bytes (a file made
- * on the Mac), else Windows-1252 (a file VB6 or this program wrote). Pure ASCII is the same either way.
+ * Text of a sequential file: UTF-8 when it starts with a UTF-8 BOM or is valid UTF-8, else Windows-1252.
+ * ASCII is valid UTF-8 and can go through the native decoder without a byte-by-byte scan.
  */
 export function decodeText(b: Uint8Array): string {
   if (b.length >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) return new TextDecoder('utf-8').decode(b.subarray(3));
-  if (b.some(x => x >= 0x80)) {
-    try { return new TextDecoder('utf-8', { fatal: true }).decode(b); } catch { /* not UTF-8 */ }
+  try {
+    return utf8.decode(b);
+  } catch {
+    return decode1252(b);
   }
-  return decode1252(b);
 }
 
 // ---- Write # ----

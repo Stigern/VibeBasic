@@ -21,6 +21,30 @@ class LoggingFs extends MemoryFs {
 }
 
 describe('FileIO robustness', () => {
+  test('sequential input preserves UTF-8 and the full Windows-1252 mapping', async () => {
+    const fs = new LoggingFs();
+    const header = [0x41, 0x0d, 0x0a];
+    fs.writeFile('/app/legacy.txt', Uint8Array.from([
+      ...header, ...Array.from({ length: 32 }, (_, i) => 0x80 + i), 0xe6, 0xff, 0x0a, 0x42,
+    ]));
+    fs.writeFile('/app/utf8.txt', Uint8Array.from([...header, 0xc3, 0xa6, 0xe2, 0x82, 0xac]));
+    fs.writeFile('/app/bom.txt', Uint8Array.from([0xef, 0xbb, 0xbf, ...header, 0xff, 0x42]));
+    const io = new FileIO(() => fs, '/app', types);
+    await io.open('legacy.txt', 'input', '', 1);
+    expect(io.lineInput(1)).toBe('A');
+    expect(io.lineInput(1)).toBe('€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f\u0090‘’“”•–—˜™š›œ\u009džŸæÿ');
+    expect(io.lineInput(1)).toBe('B');
+    await io.close([1]);
+    await io.open('utf8.txt', 'input', '', 1);
+    expect(io.lineInput(1)).toBe('A');
+    expect(io.lineInput(1)).toBe('æ€');
+    await io.close([1]);
+    await io.open('bom.txt', 'input', '', 1);
+    expect(io.lineInput(1)).toBe('A');
+    expect(io.lineInput(1)).toBe('\ufffdB');
+    await io.close([1]);
+  });
+
   test('an opening Input reserves its number and path until the read finishes', async () => {
     const fs = new LoggingFs();
     fs.writeFile('/app/input.txt', 'original');
