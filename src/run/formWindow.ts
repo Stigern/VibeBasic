@@ -515,8 +515,14 @@ export function mountFormWindow(root: HTMLElement, s: FormSnapshot, post: (m: Fr
   custom('vbautotab', id => focusNext(id));
   // MSChart: a click on a bar, point or slice (1-based series = column, data point = row; MouseFlags 0; Cancel is not used)
   custom('vbpointselect', (id, d) => emit(id, 'PointSelected', [Number(d.series), Number(d.point), Number(d.flags), 0]));
-  // MMControl / MediaPlayer buttons, Agent characters clicked or dragged: the run session decides what happens (and which events follow)
-  custom('vbuseraction', (id, d) => send({ t: 'state', id, props: { UserAction: JSON.stringify(d) } }));
+  // Media, Agent, and GameView actions are interpreted by the run session. GameView can release held input even after it is blocked.
+  on<CustomEvent>('vbuseraction', e => {
+    const tg = targetOf(e.target);
+    if (!tg?.def || e.target !== viewOf(tg.id)?.inputEl) return;
+    const release = tg.def.type === 'GameView' && e.detail?.verb === 'blur';
+    if (!release && (blocked || !usable(tg.id))) return;
+    send({ t: 'state', id: tg.id, props: { UserAction: JSON.stringify(e.detail) } });
+  });
   // MMControl / MediaPlayer: the media element ended or knows its length (reported even while the form is blocked or disabled: a
   // Play with Wait or Notify waits for it)
   on<CustomEvent>('vbmediastate', e => {
@@ -658,8 +664,15 @@ export function mountFormWindow(root: HTMLElement, s: FormSnapshot, post: (m: Fr
   if (s.cursor) setScreenCursor(s.cursor);
 
   // --- blocked overlay ---
+  const gameInputBlocked = (): boolean => blocked || surface.el.style.display === 'none';
+  function syncGameInput(): void {
+    const GameInputBlocked = gameInputBlocked();
+    for (const [id, def] of defs) if (def.type === 'GameView') viewOf(id)?.update({ GameInputBlocked });
+  }
+
   function setBlocked(b: boolean): void {
     blocked = b;
+    syncGameInput();
     if (b) surface.menuBar.close();
     if (b && !overlay) {
       overlay = document.createElement('div');
@@ -733,6 +746,7 @@ export function mountFormWindow(root: HTMLElement, s: FormSnapshot, post: (m: Fr
           state.set(m.def.id, { ...m.def.props });
           s.handled[m.def.id] = m.handled;
           surface.addControl(m.def);
+          if (m.def.type === 'GameView' && gameInputBlocked()) viewOf(m.def.id)?.update({ GameInputBlocked: true });
           tabsChanged();
           break;
         case 'handled': s.handled = m.handled; break;
@@ -745,11 +759,11 @@ export function mountFormWindow(root: HTMLElement, s: FormSnapshot, post: (m: Fr
           state.delete(m.id);
           tabsChanged();
           break;
-        case 'show': surface.el.style.display = ''; break;
+        case 'show': surface.el.style.display = ''; syncGameInput(); break;
         case 'focusInitial':   // unless code (SetFocus in Form_Activate) has already put the focus in the form
           if (!surface.el.contains(root.ownerDocument.activeElement)) focusInitial();
           break;
-        case 'hide': surface.el.style.display = 'none'; break;
+        case 'hide': surface.el.style.display = 'none'; syncGameInput(); break;
         case 'blocked': setBlocked(m.blocked); break;
         case 'validated': {
           const v = validation;

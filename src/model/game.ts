@@ -43,7 +43,19 @@ export interface GameFrame {
   d: DrawOp[];
 }
 
-export const encodeFrame = (f: GameFrame): string => JSON.stringify(f);
+export function encodeFrame({ t, n, cam, scr, s, d }: GameFrame): string {
+  return JSON.stringify({ t, n, cam, scr, s, d });
+}
+
+/** A canonical frame's serialized scene, with its leading timing and sequence fields removed. */
+export function frameSceneKey(frame: unknown): string | null {
+  if (typeof frame !== 'string' || !frame.startsWith('{"t":')) return null;
+  const timeEnd = frame.indexOf(',');
+  const sequenceEnd = frame.indexOf(',', timeEnd + 1);
+  if (!frame.startsWith(',"n":', timeEnd) || !frame.startsWith(',"cam":', sequenceEnd)) return null;
+  return '{' + frame.slice(sequenceEnd + 1);
+}
+
 export function decodeFrame(s: unknown): GameFrame | null {
   if (typeof s !== 'string' || s === '') return null;
   try { return JSON.parse(s) as GameFrame; } catch { return null; }

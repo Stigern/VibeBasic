@@ -10,7 +10,7 @@ import type { VBObject } from '../../lang/host';
 import { VBRuntimeError } from '../../lang/errors';
 import { Empty, Nothing, VBArray, VBRef, coerce, isObject, toBool, toNumber, toStr, type VBValue } from '../../lang/values';
 import { vbColorToCss } from '../../model/colors';
-import { FLAG, KIND, encodeFrame, parseLook, textBox, type DrawOp, type FrameSprite } from '../../model/game';
+import { FLAG, KIND, encodeFrame, frameSceneKey, parseLook, textBox, type DrawOp, type FrameSprite } from '../../model/game';
 import type { PictureRef, PropValue } from '../../model/types';
 import { userAction, type RichControl, type RichHost } from './richControl';
 
@@ -46,6 +46,8 @@ export function cssColor(v: VBValue | undefined, def: string): string {
 class Sprite {
   removed = false;
   x = 0; y = 0; vx = 0; vy = 0; ax = 0; ay = 0;
+  /** An explicitly chosen motion direction, used when velocity is zero. */
+  direction: number | null = null;
   angle = 0; spin = 0; scale = 1; alpha = 1;
   visible = true; flipX = false; flipY = false; fixed = false; layer = 0; seq = 0;
   /** The size before Scale. */
@@ -100,7 +102,7 @@ export class SpriteObject implements VBObject {
       case 'ax': return s.ax;
       case 'ay': return s.ay;
       case 'speed': return Math.hypot(s.vx, s.vy);
-      case 'direction': return s.vx === 0 && s.vy === 0 ? s.angle : norm(Math.atan2(s.vy, s.vx) / DEG);
+      case 'direction': return s.vx === 0 && s.vy === 0 ? s.direction ?? s.angle : norm(Math.atan2(s.vy, s.vx) / DEG);
       case 'angle': return s.angle;
       case 'spin': return s.spin;
       case 'scale': return s.scale;
@@ -146,7 +148,8 @@ export class SpriteObject implements VBObject {
         s.vx = Math.cos(d) * v; s.vy = Math.sin(d) * v; return;
       }
       case 'direction': {
-        const v = Math.hypot(s.vx, s.vy), d = n() * DEG;
+        s.direction = norm(n());
+        const v = Math.hypot(s.vx, s.vy), d = s.direction * DEG;
         s.vx = Math.cos(d) * v; s.vy = Math.sin(d) * v; return;
       }
       case 'angle': s.angle = n(); return;
@@ -239,18 +242,33 @@ function overlap(a: Sprite, b: Sprite): boolean {
   return Math.abs(a.x - b.x) * 2 < a.dw + b.dw && Math.abs(a.y - b.y) * 2 < a.dh + b.dh;
 }
 
+/** Collision bounds use the actual radius for both axes of a round sprite. */
+function collisionBounds(s: Sprite, order: number) {
+  const w = s.dw, h = s.round ? w : s.dh;
+  const left = s.x - w / 2, right = s.x + w / 2, top = s.y - h / 2, bottom = s.y + h / 2;
+  const valid = w >= 0 && h >= 0 && Math.max(w, h) <= Number.MAX_VALUE / 2 &&
+    Number.isFinite(left) && Number.isFinite(right) && Number.isFinite(top) && Number.isFinite(bottom);
+  return { order, left, right, top, bottom, valid };
+}
+
+interface KeyEdges {
+  pressed: Set<number>;
+  released: Set<number>;
+}
+
 export class GameControl implements RichControl {
   private sprites: Sprite[] = [];
   private ids = 0;
   private seqs = 0;
   private images: string[] = [];
   private imageSizes: [number, number][] = [];
+  private imageIds = new Map<string, Promise<number>>();
   private draw: DrawOp[] = [];
   private keys = new Set<number>();
-  private pressed = new Set<number>();
-  private released = new Set<number>();
+  private keyEdges: KeyEdges = { pressed: new Set(), released: new Set() };
+  private tickEdges: KeyEdges | null = null;
   private mouse = { x: 0, y: 0, buttons: 0 };
-  /** Pairs that overlapped after the last tick ("a:b", a < b). */
+  /** Pairs that overlapped after the last tick, keyed by their IDs in sprite list order. */
   private touchingPairs = new Set<string>();
   private cancelTick: (() => void) | null = null;
   private running = false;
@@ -289,32 +307,45 @@ export class GameControl implements RichControl {
 
   // --- the loop ---------------------------------------------------------------------------------------------------------
 
-  async formLoaded(): Promise<void> { if (this.p.Running !== false) this.start(); }
+  async formLoaded(): Promise<void> {
+    if (this.disposed) return;
+    if (this.p.Running !== false) this.start();
+    else {
+      this.stop();
+      this.emitIfChanged();
+    }
+  }
 
   start(): void {
     if (this.running || this.disposed) return;
     this.stopIdle();
-    this.running = true;
-    this.p.Running = true;
+    this.setRunning(true);
     this.last = this.now();
     if (!this.started) this.started = this.last;
     this.plan();
   }
 
   stop(): void {
-    this.running = false;
-    this.p.Running = false;
+    this.setRunning(false);
     this.cancelTick?.();
     this.cancelTick = null;
     if (!this.disposed && !this.idle && !this.h.schedule) this.idle = setInterval(() => this.emitIfChanged(), 100);
+  }
+
+  private setRunning(running: boolean): void {
+    this.running = running;
+    if (this.p.Running === running) return;
+    this.p.Running = running;
+    if (!this.disposed) this.h.send({ Running: running });
   }
 
   private stopIdle(): void { if (this.idle) { clearInterval(this.idle); this.idle = null; } }
 
   /** Stopped: sends the scene when the program changed it (a "Game over" drawn after Stop). Exported for tests. */
   emitIfChanged(): void {
-    const body = this.frame(true);
-    if (body !== this.lastSent) this.emit();
+    const f = this.frame(false, this.frames + 1);
+    const scene = frameSceneKey(f) ?? f;
+    if (scene !== this.lastSent) this.emit(f, scene);
   }
 
   private interval(): number { return 1000 / Math.max(1, Math.min(240, Number(this.p.FrameRate) || 60)); }
@@ -341,14 +372,17 @@ export class GameControl implements RichControl {
       while (this.fpsWindow.length && this.fpsWindow[0] < now - 1000) this.fpsWindow.shift();
       this.fps = this.fpsWindow.length;
       this.draw = [];
+      this.tickEdges = this.keyEdges;
+      this.keyEdges = { pressed: new Set(), released: new Set() };
       await this.h.raise('Tick', [new VBRef(dt)]);
-      this.pressed.clear(); this.released.clear();
+      this.tickEdges = null;
       const arrived = this.step(dt);
       for (const s of arrived) if (!s.removed) await this.h.raise('Arrived', [new VBRef(s.obj)]);
       await this.collide();
       this.camera();
       this.emit();
     } finally {
+      this.tickEdges = null;
       this.busy = false;
       this.plan();
     }
@@ -381,19 +415,48 @@ export class GameControl implements RichControl {
   private async collide(): Promise<void> {
     const live = this.sprites.filter(s => s.visible && !s.fixed);
     const now = new Set<string>();
-    const fresh: [Sprite, Sprite][] = [];
-    for (let i = 0; i < live.length; i++) {
-      const a = live[i];
-      for (let j = i + 1; j < live.length; j++) {
-        const b = live[j];
-        if (!overlap(a, b)) continue;
-        const key = `${a.id}:${b.id}`;
-        now.add(key);
-        if (!this.touchingPairs.has(key)) fresh.push([a, b]);
+    const fresh: [number, number][] = [];
+    const check = (i: number, j: number): void => {
+      const a = live[i], b = live[j];
+      if (!overlap(a, b)) return;
+      const key = `${a.id}:${b.id}`;
+      now.add(key);
+      if (!this.touchingPairs.has(key)) fresh.push([i, j]);
+    };
+    const bounds = live.map(collisionBounds);
+    const spatial = bounds.filter(b => b.valid);
+    let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+    for (const b of spatial) {
+      left = Math.min(left, b.left); right = Math.max(right, b.right);
+      top = Math.min(top, b.top); bottom = Math.max(bottom, b.bottom);
+    }
+    const vertical = bottom - top > right - left;
+    const start = vertical ? 'top' : 'left', end = vertical ? 'bottom' : 'right';
+    const crossStart = vertical ? 'left' : 'top', crossEnd = vertical ? 'right' : 'bottom';
+    spatial.sort((a, b) => a[start] - b[start]);
+    for (let i = 0; i < spatial.length; i++) {
+      const a = spatial[i];
+      for (let j = i + 1; j < spatial.length; j++) {
+        const b = spatial[j];
+        if (b[start] > a[end]) break;
+        if (b[crossStart] > a[crossEnd] || a[crossStart] > b[crossEnd]) continue;
+        check(Math.min(a.order, b.order), Math.max(a.order, b.order));
+      }
+    }
+    // Sizes or coordinates outside the range of the sweep still use the original overlap test.
+    for (const a of bounds) {
+      if (a.valid) continue;
+      for (const b of bounds) {
+        if (b.valid || b.order > a.order) check(Math.min(a.order, b.order), Math.max(a.order, b.order));
       }
     }
     this.touchingPairs = now;
-    for (const [a, b] of fresh) if (!a.removed && !b.removed) await this.h.raise('Collision', [new VBRef(a.obj), new VBRef(b.obj)]);
+    // Report new pairs in the same order as visiting the sprite list from front to back.
+    fresh.sort(([ai, aj], [bi, bj]) => ai - bi || aj - bj);
+    for (const [i, j] of fresh) {
+      const a = live[i], b = live[j];
+      if (!a.removed && !b.removed) await this.h.raise('Collision', [new VBRef(a.obj), new VBRef(b.obj)]);
+    }
   }
 
   private camera(): void {
@@ -408,21 +471,23 @@ export class GameControl implements RichControl {
     if (wh > 0) this.camY = wh <= vh ? (wh - vh) / 2 : Math.max(0, Math.min(wh - vh, this.camY));
   }
 
-  /** The frame as the window gets it (exported for tests through `frame`). */
-  frame(forCompare = false): string {
+  /** The frame as the window gets it. */
+  frame(forCompare = false, sequence = this.frames): string {
     const list = this.sprites.filter(s => s.visible && s.alpha > 0).sort((a, b) => a.layer - b.layer || a.seq - b.seq);
     const s: FrameSprite[] = list.map(sp => {
       const flags = (sp.flipX ? FLAG.flipX : 0) | (sp.flipY ? FLAG.flipY : 0) | (sp.fixed ? FLAG.fixed : 0);
       const extra: FrameSprite[10] = sp.kind === KIND.text ? sp.text : sp.kind === KIND.image ? [sp.image, sp.frame % Math.max(1, sp.frames), sp.frameW, sp.frameH] : 0;
       return [sp.id, sp.kind, r1(sp.x), r1(sp.y), r1(sp.dw), r1(sp.dh), r1(sp.angle), sp.alpha, flags, sp.color, extra];
     });
-    return encodeFrame({ t: forCompare ? 0 : Math.round(this.now()), n: forCompare ? 0 : this.frames, cam: [r1(this.camX), r1(this.camY), this.zoom], scr: this.screen(), s, d: this.draw });
+    return encodeFrame({
+      t: forCompare ? 0 : Math.round(this.now()), n: forCompare ? 0 : sequence,
+      cam: [r1(this.camX), r1(this.camY), this.zoom], scr: this.screen(), s, d: this.draw,
+    });
   }
 
-  private emit(): void {
+  private emit(f = this.frame(false, this.frames + 1), scene = frameSceneKey(f) ?? f): void {
     this.frames++;
-    this.lastSent = this.frame(true);
-    const f = this.frame();
+    this.lastSent = scene;
     this.p.GameFrame = f;
     this.h.send({ GameFrame: f });
   }
@@ -497,13 +562,21 @@ export class GameControl implements RichControl {
 
   private async useImage(s: Sprite, url: string | null): Promise<void> {
     if (!url) throw new VBRuntimeError(481);
-    let i = this.images.indexOf(url);
-    if (i < 0) {
-      i = this.images.push(url) - 1;
-      this.imageSizes[i] = (await this.h.imageSize(url)) ?? [32, 32];
-      this.p.GameImages = this.images.slice();
-      this.h.send({ GameImages: this.images.slice() });
+    let image = this.imageIds.get(url);
+    if (!image) {
+      image = this.h.imageSize(url).then(size => {
+        const i = this.images.push(url) - 1;
+        this.imageSizes[i] = size ?? [32, 32];
+        this.p.GameImages = this.images.slice();
+        this.h.send({ GameImages: this.images.slice() });
+        return i;
+      }, error => {
+        this.imageIds.delete(url);
+        throw error;
+      });
+      this.imageIds.set(url, image);
     }
+    const i = await image;
     s.kind = KIND.image; s.image = i;
     [s.w, s.h] = this.imageSizes[i];
     s.frameW = 0; s.frameH = 0; s.frames = 1;
@@ -583,8 +656,8 @@ export class GameControl implements RichControl {
         return best ? best.obj : Nothing;
       }
       case 'keydown': return this.keys.has(coerce(args[0] ?? 0, 'Long') as number);
-      case 'keypressed': return this.pressed.has(coerce(args[0] ?? 0, 'Long') as number);
-      case 'keyreleased': return this.released.has(coerce(args[0] ?? 0, 'Long') as number);
+      case 'keypressed': return (this.tickEdges ?? this.keyEdges).pressed.has(coerce(args[0] ?? 0, 'Long') as number);
+      case 'keyreleased': return (this.tickEdges ?? this.keyEdges).released.has(coerce(args[0] ?? 0, 'Long') as number);
       case 'follow': {
         const v = opt(args, 0);
         this.follow = v === undefined || v === Nothing ? null : this.spriteArg(v);
@@ -623,17 +696,18 @@ export class GameControl implements RichControl {
     if (a.verb === 'key') {
       const code = Number(a.code);
       if (a.down) {
-        if (!this.keys.has(code)) this.pressed.add(code);
+        if (!this.keys.has(code)) this.keyEdges.pressed.add(code);
         this.keys.add(code);
         void this.h.raise('KeyDown', [new VBRef(code), new VBRef(shift)]);
       } else {
         this.keys.delete(code);
-        this.released.add(code);
+        this.keyEdges.released.add(code);
         void this.h.raise('KeyUp', [new VBRef(code), new VBRef(shift)]);
       }
     } else if (a.verb === 'blur') {
-      for (const k of this.keys) this.released.add(k);
+      for (const k of this.keys) this.keyEdges.released.add(k);
       this.keys.clear();
+      this.mouse.buttons = 0;
     } else if (a.verb === 'mouse') {
       this.mouse.x = Number(a.x) || 0; this.mouse.y = Number(a.y) || 0;
       const button = Number(a.button) || 0;
@@ -642,7 +716,8 @@ export class GameControl implements RichControl {
       const ev = a.kind === 'down' ? 'MouseDown' : a.kind === 'up' ? 'MouseUp' : 'MouseMove';
       const wx = this.camX + this.mouse.x / this.zoom, wy = this.camY + this.mouse.y / this.zoom;
       void this.h.raise(ev, [new VBRef(a.kind === 'move' ? this.mouse.buttons : button), new VBRef(shift), new VBRef(wx), new VBRef(wy)]);
-      if (a.kind === 'up') void this.h.raise('Click', []);
+      const click: unknown = a.click;
+      if (a.kind === 'up' && click !== false) void this.h.raise('Click', []);
     }
   }
 

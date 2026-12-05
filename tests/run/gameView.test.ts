@@ -1,25 +1,26 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, test } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { VBRuntimeError } from '../../src/lang/errors';
 import { Empty, VBRef, type VBValue } from '../../src/lang/values';
 import { newControl, newForm, newProject } from '../../src/model/controls';
-import { KIND, decodeFrame, parseLook, textBox } from '../../src/model/game';
+import { KIND, decodeFrame, encodeFrame, frameSceneKey, parseLook, textBox, type GameFrame } from '../../src/model/game';
 import type { Project, PropValue } from '../../src/model/types';
-import { GameControl, SpriteObject, frameList } from '../../src/run/objects/gameControl';
+import { PictureObject } from '../../src/run/objects/appObjects';
+import { GameControl, SpriteObject, frameList, type GameHost } from '../../src/run/objects/gameControl';
 import { InlineFormHost } from '../../src/run/inlineFormHost';
 import { RunSession } from '../../src/run/session';
 
 // --- the engine on its own: a fake host, the clock and the ticks driven by hand ----------------------------------------
 
-function engine(props: Record<string, PropValue> = {}) {
+function engine(props: Record<string, PropValue> = {}, host: Partial<GameHost> = {}) {
   let clock = 1000;
   const raised: [string, VBValue[]][] = [];
   const sent: Record<string, PropValue>[] = [];
-  const handlers: Record<string, (args: VBValue[]) => void> = {};
+  const handlers: Record<string, (args: VBValue[]) => void | Promise<void>> = {};
   const p: Record<string, PropValue> = { Running: true, FrameRate: 60, ScreenWidth: 0, ScreenHeight: 0, WorldWidth: 0, WorldHeight: 0, ...props };
   const g = new GameControl({
     props: p, name: 'Game1',
-    raise: async (event, args) => { const v = args.map(a => a.value); raised.push([event, v]); handlers[event]?.(v); },
+    raise: async (event, args) => { const v = args.map(a => a.value); raised.push([event, v]); await handlers[event]?.(v); },
     send: x => { sent.push(x); },
     openMedia: () => Promise.reject(new VBRuntimeError(53)),
     loadPicture: async () => { throw new VBRuntimeError(53); },
@@ -28,12 +29,13 @@ function engine(props: Record<string, PropValue> = {}) {
     sizePx: () => ({ w: 480, h: 360 }),
     now: () => clock,
     schedule: () => () => {},
+    ...host,
   });
   const call = (name: string, ...args: VBValue[]) => g.call(name.toLowerCase(), args) as VBValue | Promise<VBValue>;
   const add = async (...args: VBValue[]) => (await call('AddSprite', ...args)) as SpriteObject;
   const step = async (ms = 1000 / 60) => { clock += ms; await g.tick(); };
   const lastFrame = () => decodeFrame([...sent].reverse().find(x => 'GameFrame' in x)?.GameFrame)!;
-  g.start();
+  if (p.Running !== false) g.start();
   return { g, call, add, step, raised, sent, handlers, lastFrame, props: p };
 }
 
@@ -62,6 +64,36 @@ describe('GameView looks', () => {
 });
 
 describe('GameView engine', () => {
+  test('canonical scene keys ignore metadata and preserve all visual content', () => {
+    const frame: GameFrame = { n: 3, t: 123, cam: [10, 20, 1], scr: [480, 360], s: [], d: [['t', 0, 0, '"t":123', 'white', 16]] };
+    const key = frameSceneKey(encodeFrame(frame));
+    expect(key).toBe(JSON.stringify({ cam: frame.cam, scr: frame.scr, s: frame.s, d: frame.d }));
+    expect(frameSceneKey(encodeFrame({ ...frame, n: 4, t: 140 }))).toBe(key);
+    expect(frameSceneKey(JSON.stringify(frame))).toBeNull();
+  });
+
+  test('initially stopped: form load sends the initial scene and starts idle updates without ticks', async () => {
+    vi.useFakeTimers();
+    const e = engine({ Running: false }, { schedule: undefined });
+    try {
+      const sprite = await e.add('ship', 'box:10', 15, 20);
+      e.call('DrawText', 25, 30, 'Press Start');
+      await e.g.formLoaded();
+      expect(e.sent).toHaveLength(1);
+      expect(e.lastFrame().s[0].slice(2, 4)).toEqual([15, 20]);
+      expect(e.lastFrame().d[0]).toEqual(['t', 25, 30, 'Press Start', 'white', 16]);
+      sprite.setMember('X', [], 35);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(e.lastFrame().s[0][2]).toBe(35);
+      expect(e.sent).toHaveLength(2);
+      expect(e.raised).toEqual([]);
+      expect(e.g.get('Running')).toBe(false);
+    } finally {
+      e.g.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   test('stopped: what the program draws or moves afterwards is still sent (a "Game over"), and only when it changed', async () => {
     const e = engine();
     await e.add('p', 'box:10', 10, 10);
@@ -106,6 +138,33 @@ describe('GameView engine', () => {
     expect(e.lastFrame().d).toEqual([['t', 10, 20, 'Hi', 'yellow', 16]]);
   });
 
+  test('each outgoing scene is built and serialized once, including after Stop', async () => {
+    const sizePx = vi.fn(() => ({ w: 480, h: 360 }));
+    const e = engine({}, { sizePx });
+    await e.add('ship', 'box:10', 15, 20);
+    const stringify = vi.spyOn(JSON, 'stringify');
+    let runningBuilds: number;
+    let stoppedBuilds: number;
+    let serializations: number;
+    try {
+      sizePx.mockClear();
+      await e.step(10);
+      runningBuilds = sizePx.mock.calls.length;
+      e.call('Stop');
+      e.call('DrawText', 25, 30, 'Stopped');
+      sizePx.mockClear();
+      e.g.emitIfChanged();
+      stoppedBuilds = sizePx.mock.calls.length;
+      serializations = stringify.mock.calls.length;
+    } finally {
+      stringify.mockRestore();
+    }
+    expect(runningBuilds).toBe(2);   // camera and scene
+    expect(stoppedBuilds).toBe(1);
+    expect(serializations).toBe(2);
+    expect(e.lastFrame()).toMatchObject({ n: 2, t: 1010 });
+  });
+
   test('Collision is raised once when two sprites start to overlap (older sprite first); circles collide as circles', async () => {
     const e = engine();
     const p = await e.add('player', 'circle:10', 0, 0);
@@ -118,6 +177,53 @@ describe('GameView engine', () => {
     await e.step(10);   // still overlapping: no second event
     const hits = e.raised.filter(r => r[0] === 'Collision').map(r => r[1].map(v => (v as SpriteObject).getMember('Name', [])));
     expect(hits).toEqual([['player', 'rock']]);
+  });
+
+  test('Collision preserves sprite order and skips removed sprites despite a different spatial order', async () => {
+    const e = engine();
+    const a = await e.add('a', 'box:20', 8, 0);
+    const b = await e.add('b', 'circle:10', -2, 0);
+    const c = await e.add('c', 'box:20', 0, -5);
+    const d = await e.add('d', 'circle:10', -5, -5);
+    b.setMember('Layer', [], -5);
+    const hits: string[][] = [];
+    e.handlers.Collision = args => {
+      hits.push(args.map(s => (s as SpriteObject).getMember('Name', []) as string));
+      if (args[0] === a && args[1] === b) c.callMethod('Remove', []);
+    };
+    await e.step();
+    expect(hits).toEqual([['a', 'b'], ['a', 'd'], ['b', 'd']]);
+    await e.step();
+    expect(hits).toHaveLength(3);
+    d.setMember('Y', [], 100);
+    await e.step();
+    d.setMember('Y', [], -5);
+    await e.step();
+    expect(hits.slice(3)).toEqual([['a', 'd'], ['b', 'd']]);
+  });
+
+  test('Collision bounds use the full radius of a round ellipse and preserve strict edge contact', async () => {
+    const e = engine();
+    const ellipse = await e.add('ellipse', 'ellipse:20x19.6', -20, -20);
+    const overlap = await e.add('overlap', 'box:1', -20, -9.6);
+    await e.add('tangent', 'box:2', -9, -20);
+    const hits: VBValue[][] = [];
+    e.handlers.Collision = args => { hits.push(args); };
+    await e.step();
+    expect(hits).toEqual([[ellipse, overlap]]);
+  });
+
+  test.each(['horizontal', 'vertical'])('Collision rejects distant pairs in a sparse %s scene', async layout => {
+    const e = engine();
+    const widths: ReturnType<typeof vi.spyOn>[] = [];
+    for (let i = 0; i < 100; i++) {
+      const s = await e.add('sprite', 'circle:1', layout === 'horizontal' ? i * 4 : 0, layout === 'vertical' ? i * 4 : 0);
+      widths.push(vi.spyOn(s.s, 'dw', 'get'));
+    }
+    await e.step();
+    expect(e.raised.map(([event]) => event)).toEqual(['Tick']);
+    const widthReads = widths.reduce((total, width) => total + width.mock.calls.length, 0);
+    expect(widthReads).toBeLessThan(500);
   });
 
   test('MoveTo travels at its speed and raises Arrived; Remove takes a sprite out of the frame', async () => {
@@ -153,6 +259,34 @@ describe('GameView engine', () => {
     expect(e.raised.filter(r => r[0] === 'KeyDown').map(r => r[1][0])).toEqual([37, 32]);
   });
 
+  test('key transitions during an awaited Tick are visible to the next Tick', async () => {
+    const e = engine();
+    const key = (down: number) => e.g.applyState({ UserAction: JSON.stringify({ verb: 'key', code: 32, down }) });
+    let release!: () => void;
+    const slow = new Promise<void>(r => { release = r; });
+    const edges = () => [e.call('KeyPressed', 32), e.call('KeyReleased', 32)];
+    const snapshots: (VBValue | Promise<VBValue>)[][] = [];
+    e.handlers.Tick = async () => {
+      snapshots.push(edges());
+      await slow;
+      snapshots.push(edges());
+    };
+    const first = e.step();
+    key(1);
+    expect(e.call('KeyDown', 32)).toBe(true);
+    key(0);
+    expect(e.call('KeyDown', 32)).toBe(false);
+    release();
+    await first;
+    await e.step();
+    await e.step();
+    expect(snapshots).toEqual([
+      [false, false], [false, false],
+      [true, true], [true, true],
+      [false, false], [false, false],
+    ]);
+  });
+
   test('camera: Follow centres on a sprite inside the world; mouse positions are world positions', async () => {
     const e = engine({ WorldWidth: 1000, WorldHeight: 360 });
     const p = await e.add('hero', 'box:10', 600, 200);
@@ -166,6 +300,21 @@ describe('GameView engine', () => {
     expect(e.g.get('MouseX')).toBe(530);
     expect(e.g.get('MouseButton')).toBe(1);
     expect(e.raised.find(r => r[0] === 'MouseDown')![1]).toEqual([1, 0, 530, 20]);
+  });
+
+  test('a release outside the game clears that button without clicking, and blur clears all buttons', () => {
+    const e = engine();
+    const action = (report: object) => e.g.applyState({ UserAction: JSON.stringify(report) });
+    action({ verb: 'mouse', kind: 'down', button: 1, x: 10, y: 10 });
+    action({ verb: 'mouse', kind: 'down', button: 2, x: 10, y: 10 });
+    action({ verb: 'mouse', kind: 'up', button: 1, x: -1, y: -1, click: false });
+    expect(e.g.get('MouseButton')).toBe(2);
+    expect(e.raised.at(-1)).toEqual(['MouseUp', [1, 0, -1, -1]]);
+    action({ verb: 'blur' });
+    expect(e.g.get('MouseButton')).toBe(0);
+    action({ verb: 'mouse', kind: 'down', button: 1, x: 10, y: 10 });
+    action({ verb: 'mouse', kind: 'up', button: 1, x: 10, y: 10 });
+    expect(e.raised.at(-1)).toEqual(['Click', []]);
   });
 
   test('a fixed logical screen; queries Sprite, Sprites, Count, Touching, SpriteAt, Nearest', async () => {
@@ -208,6 +357,57 @@ describe('GameView engine', () => {
     expect(s.callMethod('AngleTo', [40, 0])).toBe(270);
   });
 
+  test('an explicit Direction persists while stationary, independently of Angle', async () => {
+    const e = engine();
+    const s = await e.add('ship', 'box:10', 0, 0);
+    s.setMember('Direction', [], 450);
+    s.setMember('Angle', [], 30);
+    expect(s.getMember('Direction', [])).toBe(90);
+    expect(s.getMember('Speed', [])).toBe(0);
+    s.setMember('Speed', [], 100);
+    expect(s.getMember('VX', [])).toBeCloseTo(0);
+    expect(s.getMember('VY', [])).toBeCloseTo(100);
+    expect(s.getMember('Angle', [])).toBe(30);
+    s.setMember('Speed', [], 0);
+    expect(s.getMember('Direction', [])).toBe(90);
+  });
+
+  test('concurrent sprites using one picture wait for and reuse its dimensions', async () => {
+    let resolve!: (size: [number, number]) => void;
+    const pending = new Promise<[number, number]>(r => { resolve = r; });
+    const imageSize = vi.fn(() => pending);
+    const e = engine({}, { resolveAsset: ref => ref.asset, imageSize });
+    const pic = new PictureObject({ asset: 'ship' });
+    const both = Promise.allSettled([e.add('a', pic), e.add('b', pic)]);
+    resolve([96, 48]);
+    expect(await both).toMatchObject([
+      { status: 'fulfilled', value: { s: { w: 96, h: 48, image: 0 } } },
+      { status: 'fulfilled', value: { s: { w: 96, h: 48, image: 0 } } },
+    ]);
+    const c = await e.add('c', pic);
+    expect(c.getMember('Width', [])).toBe(96);
+    expect(imageSize).toHaveBeenCalledTimes(1);
+    expect(e.sent).toEqual([{ GameImages: ['ship'] }]);
+  });
+
+  test('a failed picture lookup can be retried without publishing an incomplete image', async () => {
+    const failure = new Error('image size lookup failed');
+    const size: [number, number] = [96, 48];
+    const imageSize = vi.fn().mockRejectedValueOnce(failure).mockResolvedValueOnce(size);
+    const e = engine({}, { resolveAsset: ref => ref.asset, imageSize });
+    const pic = new PictureObject({ asset: 'ship' });
+    const both = Promise.allSettled([e.add('a', pic), e.add('b', pic)]);
+    expect(await both).toEqual([
+      { status: 'rejected', reason: failure },
+      { status: 'rejected', reason: failure },
+    ]);
+    expect(e.sent).toEqual([]);
+    expect(e.call('Count')).toBe(0);
+    expect((await e.add('c', pic)).getMember('Width', [])).toBe(96);
+    expect(imageSize).toHaveBeenCalledTimes(2);
+    expect(e.sent).toEqual([{ GameImages: ['ship'] }]);
+  });
+
   test('Stop holds the loop; ticks while the last Tick still runs are skipped', async () => {
     const e = engine();
     let release!: () => void;
@@ -227,6 +427,15 @@ describe('GameView engine', () => {
     await e.step();
     expect(e.raised.filter(r => r[0] === 'Tick').length).toBe(1);
     expect(Empty).toBe(Empty);
+  });
+
+  test('Stop and Start report changes to the window once', () => {
+    const e = engine();
+    e.call('Stop');
+    e.call('Stop');
+    e.call('Start');
+    e.call('Start');
+    expect(e.sent).toEqual([{ Running: false }, { Running: true }]);
   });
 });
 
