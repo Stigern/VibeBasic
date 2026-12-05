@@ -13,10 +13,12 @@ import { CONTROL_TYPES, getPropDef, type EventDef } from '../model/controls';
 import { formEvents, formObjectName } from '../model/mdi';
 import { buildEventStub, findProcedureRange, insertProcedure, listProcedures, procLabel } from '../model/procedures';
 import type { ControlType, FormDef, Project } from '../model/types';
+import { isMac } from '../platform';
 import { compileErrorBox } from '../ui98/dialogs';
 import { createCombo, type Combo } from '../ui98/combo';
 import { h } from '../ui98/dom';
 import { createMdiWindow, type MdiWindow } from '../ui98/mdiWindow';
+import { setCodeMenuBreakpoint } from './contextMenus';
 import { openDesigner } from './designer';
 import type { IdeState } from './ideState';
 import type { IdeActions } from './menus';
@@ -186,8 +188,13 @@ const breakExt: Extension = [
     lineMarkerChange: u => breakPos(u.startState) !== breakPos(u.state) || u.startState.field(bpField) !== u.state.field(bpField)
       || u.startState.field(callField) !== u.state.field(callField) || u.docChanged,
     initialSpacer: () => arrow,
-    // a click in the margin toggles the line's breakpoint (VB6)
-    domEventHandlers: { mousedown: (v, line) => { toggleBreakpointAt(v, v.state.doc.lineAt(line.from).number); return true; } },
+    domEventHandlers: {
+      mousedown: (v, line, e) => {
+        if (!(e instanceof MouseEvent) || e.button !== 0 || (isMac() && e.ctrlKey)) return false;
+        toggleBreakpointAt(v, v.state.doc.lineAt(line.from).number);
+        return true;
+      },
+    },
   }),
 ];
 
@@ -578,12 +585,17 @@ export function openCodeWindow(ide: IdeState, itemId: string, env?: CodeEnv): Co
     view.dispatch({ effects: kept.filter(n => n <= view.state.doc.lines).map(n => bpEffect.of({ toggle: view.state.doc.line(n).from })) });
     saved(ide).delete(itemId);
   }
-  // Right-click: the caret goes to the clicked spot unless that lies in the selection (Cut / Copy keep it), so Toggle
-  // Breakpoint and Quick Watch act on the clicked line. The menu itself is the IDE's (contextMenus.ts).
   editorEl.addEventListener('contextmenu', e => {
-    const pos = view.posAtCoords({ x: e.clientX, y: e.clientY });
-    const sel = view.state.selection.main;
-    if (pos !== null && (pos < sel.from || pos > sel.to)) view.dispatch({ selection: { anchor: pos } });
+    const inMargin = e.target instanceof Element && e.target.closest('.cm-vb-margin');
+    const pos = inMargin ? view.lineBlockAtHeight(e.clientY - view.documentTop).from
+      : view.posAtCoords({ x: e.clientX, y: e.clientY });
+    if (pos !== null) {
+      const line = view.state.doc.lineAt(pos).number;
+      setCodeMenuBreakpoint(e, () => { if (!closed) toggleBreakpointAt(view, line); });
+      // Cut and Copy still use the existing selection when the click falls inside it.
+      const sel = view.state.selection.main;
+      if (pos < sel.from || pos > sel.to) view.dispatch({ selection: { anchor: pos } });
+    }
     view.focus();
   });
 

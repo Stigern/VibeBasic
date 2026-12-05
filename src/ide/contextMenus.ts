@@ -116,26 +116,33 @@ export function designerMenu(env: ContextMenuEnv): PopupItem[] {
   ];
 }
 
+// The editor supplies a breakpoint command for the clicked line, which may be different from the caret's line.
+const codeMenuBreakpoints = new WeakMap<MouseEvent, () => void>();
+export function setCodeMenuBreakpoint(event: MouseEvent, toggle: () => void): void {
+  codeMenuBreakpoints.set(event, toggle);
+}
+
 /** Code window: the Edit commands, IntelliSense, breakpoint and watch commands, View Object and Ask AI.... */
-export function codeMenu(env: ContextMenuEnv): PopupItem[] {
+export function codeMenu(env: ContextMenuEnv, toggleBreakpoint?: () => void): PopupItem[] {
   const c = (id: IdeActionName, label?: string) => commandItem(env.menus, id, label);
+  const breakpoint = c('toggleBreakpoint');
   return [
     c('cut'), c('copy'), c('paste'), c('selectAll'),
     SEP, c('listMembers'), c('quickInfo'), c('parameterInfo'), c('completeWord'),
-    SEP, c('toggleBreakpoint'), c('runToCursor'), c('addWatch'), c('quickWatch'),
+    SEP, toggleBreakpoint ? { ...breakpoint, action: toggleBreakpoint } : breakpoint, c('runToCursor'), c('addWatch'), c('quickWatch'),
     SEP, c('viewObject', 'View Object'),
     SEP, c('askAi'),
   ];
 }
 
 /** The IDE menu for a right-click on `target`, or null where VB6 showed none. */
-export function contextMenuFor(env: ContextMenuEnv, target: Element): PopupItem[] | null {
+export function contextMenuFor(env: ContextMenuEnv, target: Element, event?: MouseEvent): PopupItem[] | null {
   if (target.closest('.ide98-toolbox')) return toolboxMenu(env);
   if (target.closest('.ide98-project')) {
     const row = target.closest<HTMLElement>('.pe98-row');
     return explorerMenu(env, row?.dataset.id ?? null);
   }
-  if (target.closest('.cw-editor')) return codeMenu(env);
+  if (target.closest('.cw-editor')) return codeMenu(env, event && codeMenuBreakpoints.get(event));
   if (target.closest('.dsg-stage')) return designerMenu(env);
   return null;
 }
@@ -159,7 +166,7 @@ export function attachContextMenus(doc: Document, env: ContextMenuEnv): () => vo
     const t = e.target instanceof Element ? e.target : (e.target as Node | null)?.parentElement ?? null;
     if (t && isTextField(t)) return;
     e.preventDefault();
-    const items = t ? contextMenuFor(env, t) : null;
+    const items = t ? contextMenuFor(env, t, e) : null;
     if (items) popupMenu(doc, e.clientX, e.clientY, items);
   };
   doc.addEventListener('contextmenu', onContext);

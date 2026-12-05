@@ -187,6 +187,7 @@ interface Entry {
 }
 
 export class ProjectIndex {
+  private indexedProject?: Project;
   private cache = new Map<string, Entry>();
   /** Each module index's symbols by lower-case name, in their order (made once per index). */
   private byName = new WeakMap<ModuleIndex, Map<string, Sym[]>>();
@@ -197,8 +198,7 @@ export class ProjectIndex {
   constructor(private getProject: () => Project, private now: () => number = () => Date.now(),
     private build: typeof indexModule = indexModule) {}
 
-  private find(name: string): { kind: ModuleIndex['kind']; code: string; controls?: Project['forms'][number]['controls']; name: string } | undefined {
-    const p = this.getProject();
+  private find(p: Project, name: string): { kind: ModuleIndex['kind']; code: string; controls?: Project['forms'][number]['controls']; name: string } | undefined {
     const key = lc(name);
     const f = p.forms.find(x => lc(x.name) === key);
     if (f) return { kind: 'form', code: f.code, controls: f.controls, name: f.name };
@@ -209,7 +209,14 @@ export class ProjectIndex {
 
   /** The index of a form, module or class; stale by up to 300 ms (so its line ranges may be those of older text), and the last good one when the text does not parse. */
   module(name: string): ModuleIndex | null {
-    const src = this.find(name);
+    const project = this.getProject();
+    // Commands edit a live project in place. A replacement starts with fresh indexes.
+    if (this.indexedProject !== project) {
+      this.indexedProject = project;
+      this.cache.clear();
+      this.publics = null;
+    }
+    const src = this.find(project, name);
     if (!src) return null;
     const key = lc(src.name);
     const hit = this.cache.get(key);

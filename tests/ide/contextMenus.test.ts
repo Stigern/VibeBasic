@@ -11,6 +11,7 @@ import { createProjectExplorer, registerProjectActions } from '../../src/ide/pro
 import { createToolbox } from '../../src/ide/toolbox';
 import { addControlsCmd } from '../../src/model/commands';
 import { newControl } from '../../src/model/controls';
+import { platform, setPlatform, winPaths } from '../../src/platform';
 
 // jsdom has no layout; CodeMirror measures through Range rects
 const rect = { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON() {} };
@@ -183,6 +184,69 @@ test('designer: a right-click selects the control under the pointer and shows th
   expect(entries()[2]).toBe('Lock Controls (on)');
   entry('View Code').click();
   expect(ide.activeView).toEqual({ kind: 'code', itemId: form.id });
+});
+
+test('the breakpoint margin only toggles on primary press or the clicked line’s menu command', () => {
+  const form = ide.project.forms[0];
+  form.code = 'Sub Main()\n  x = 1\n  x = 2\nEnd Sub';
+  const cw = openCodeWindow(ide, form.id, { mdiHost: layout.mdiHost, actions });
+  const view = (cw as unknown as { view: EditorView }).view;
+  cw.gotoLine(3);
+  const margin = view.dom.querySelector('.cm-vb-margin')!;
+  // jsdom has no geometry. Place the margin click on line 2, outside the code text.
+  vi.spyOn(view, 'lineBlockAtHeight').mockReturnValue(view.lineBlockAt(view.state.doc.line(2).from));
+  vi.spyOn(view, 'posAtCoords').mockReturnValue(null);
+  const press = (button: number) => margin.dispatchEvent(new MouseEvent('mousedown', { button, bubbles: true, cancelable: true }));
+  const openMenu = () => { press(2); rightClick(margin, { button: 2 }); };
+
+  openMenu();
+  expect(cw.breakpointLines()).toEqual([]);
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  expect(cw.breakpointLines()).toEqual([]);
+  press(1);
+  expect(cw.breakpointLines()).toEqual([]);
+
+  press(0);
+  expect(cw.breakpointLines()).toEqual([2]);
+  openMenu();
+  expect(cw.breakpointLines()).toEqual([2]);
+  entry('Toggle Breakpoint').click();
+  expect(cw.breakpointLines()).toEqual([]);
+});
+
+test('macOS Control-click opens the gutter menu without setting a breakpoint', () => {
+  const current = platform(), nativePaths = winPaths();
+  setPlatform('mac');
+  try {
+    const form = ide.project.forms[0];
+    form.code = 'Sub Main()\n  x = 1\nEnd Sub';
+    const cw = openCodeWindow(ide, form.id, { mdiHost: layout.mdiHost, actions });
+    const view = (cw as unknown as { view: EditorView }).view;
+    const margin = view.dom.querySelector('.cm-vb-margin')!;
+    vi.spyOn(view, 'lineBlockAtHeight').mockReturnValue(view.lineBlockAt(view.state.doc.line(2).from));
+
+    margin.dispatchEvent(new MouseEvent('mousedown', { ctrlKey: true, button: 0, bubbles: true, cancelable: true }));
+    rightClick(margin, { ctrlKey: true, button: 0 });
+    expect(menuEl()).not.toBeNull();
+    expect(cw.breakpointLines()).toEqual([]);
+  } finally {
+    setPlatform(current, nativePaths);
+  }
+});
+
+test('the breakpoint menu targets the clicked line within a preserved multiline selection', () => {
+  const form = ide.project.forms[0];
+  form.code = 'Sub Main()\n  x = 1\n  x = 2\nEnd Sub';
+  const cw = openCodeWindow(ide, form.id, { mdiHost: layout.mdiHost, actions });
+  const view = (cw as unknown as { view: EditorView }).view;
+  const from = view.state.doc.line(2).from, to = view.state.doc.line(3).to;
+  view.dispatch({ selection: { anchor: from, head: to } });
+  vi.spyOn(view, 'posAtCoords').mockReturnValue(from + 2);
+  rightClick(view.contentDOM, { button: 2 });
+  expect(view.state.selection.main.from).toBe(from);
+  expect(view.state.selection.main.to).toBe(to);
+  entry('Toggle Breakpoint').click();
+  expect(cw.breakpointLines()).toEqual([2]);
 });
 
 test('code window: Edit, IntelliSense, breakpoint and watch commands; Select All and Cut act on the editor', async () => {

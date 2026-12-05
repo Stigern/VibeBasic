@@ -58,14 +58,16 @@ describe('symbol index', () => {
   });
 
   test('forms add their controls, a control array once with isArray', () => {
-    const ix = new ProjectIndex(() => project(FORM));
+    const p = project(FORM);
+    const ix = new ProjectIndex(() => p);
     const syms = ix.module('Form1')!.symbols.filter(s => s.kind === 'control');
     expect(syms.map(s => s.name)).toEqual(['Text1', 'count', 'Lbl']);
     expect(syms[2]).toMatchObject({ isArray: true, controlType: 'Label' });
   });
 
   test('scope: a local shadows a module variable and a control', () => {
-    const ix = new ProjectIndex(() => project(FORM));
+    const p = project(FORM);
+    const ix = new ProjectIndex(() => p);
     expect(ix.resolveName('Form1', 13, 'count')).toMatchObject({ kind: 'variable', type: 'String' });
     expect(ix.resolveName('Form1', 18, 'count')).toMatchObject({ kind: 'variable', type: 'Integer' });
     expect(ix.resolveName('Form1', 13, 'n')).toMatchObject({ kind: 'parameter' });
@@ -75,31 +77,61 @@ describe('symbol index', () => {
   });
 
   test('half-typed code keeps the last good index of the module', () => {
-    let p = project(FORM);
+    const p = project(FORM);
     let parses = true;
     const ix = new ProjectIndex(() => p, undefined, (n, k, c) => (parses ? indexModule(n, k, c) : null));
     expect(ix.module('Form1')!.symbols.some(s => s.name === 'Go')).toBe(true);
     vi.advanceTimersByTime(400);
     parses = false;
-    p = project('Sub Half(');
+    p.forms[0].code = 'Sub Half(';
     const stale = ix.module('Form1');
     expect(stale!.symbols.some(s => s.name === 'Go')).toBe(true);
   });
 
   test('Public names of a standard module are found from a form; Private ones are not', () => {
-    const ix = new ProjectIndex(() => project(FORM, 'Public Shared As Long\nPrivate Hidden As Long\nPublic Sub Hello()\nEnd Sub\n'));
+    const p = project(FORM, 'Public Shared As Long\nPrivate Hidden As Long\nPublic Sub Hello()\nEnd Sub\n');
+    const ix = new ProjectIndex(() => p);
     expect(ix.resolveName('Form1', 18, 'Shared')).toMatchObject({ module: 'Mod1' });
     expect(ix.resolveName('Form1', 18, 'Hello')).toMatchObject({ kind: 'procedure' });
     expect(ix.resolveName('Form1', 18, 'Hidden')).toBeUndefined();
   });
 
+  test('replacing the project indexes a same-name module with identical source as a class', () => {
+    let p = project('', 'Public Shared As Long');
+    const ix = new ProjectIndex(() => p);
+    expect(ix.module('Mod1')?.kind).toBe('module');
+    expect(ix.resolveName('Form1', 1, 'Shared')).toMatchObject({ module: 'Mod1' });
+
+    p = project('', 'Public Shared As Long', { modules: [{ id: 'm', name: 'Mod1', kind: 'class', code: 'Public Shared As Long' }] });
+    expect(ix.module('Mod1')?.kind).toBe('class');
+    expect(ix.resolveName('Form1', 1, 'Shared')).toBeUndefined();
+  });
+
+  test('a replacement project has its own form symbols immediately, inside the throttle', () => {
+    let p = project('Public OldName As Long');
+    const ix = new ProjectIndex(() => p);
+    expect(ix.resolveName('Form1', 1, 'OldName')).toMatchObject({ kind: 'variable' });
+    p = project('Public NewName As Long');
+    expect(ix.resolveName('Form1', 1, 'OldName')).toBeUndefined();
+    expect(ix.resolveName('Form1', 1, 'NewName')).toMatchObject({ kind: 'variable' });
+  });
+
+  test('an unparseable form in a replacement project cannot use the old project’s symbols', () => {
+    let p = project('Public OldName As Long');
+    const ix = new ProjectIndex(() => p, undefined, (n, k, c) => c === 'Sub Half(' ? null : indexModule(n, k, c));
+    expect(ix.resolveName('Form1', 1, 'OldName')).toMatchObject({ kind: 'variable' });
+    vi.advanceTimersByTime(400);
+    p = project('Sub Half(');
+    expect(ix.resolveName('Form1', 1, 'OldName')).toBeUndefined();
+  });
+
   test('the index is not rebuilt when the code is unchanged, and a change is re-indexed at most every 300 ms', () => {
     const spy = vi.fn(indexModule);
-    let p = project(FORM);
+    const p = project(FORM);
     const ix = new ProjectIndex(() => p, undefined, spy);
     ix.module('Form1'); ix.module('Form1');
     expect(spy.mock.calls.filter(c => c[0] === 'Form1')).toHaveLength(1);
-    p = project(FORM + 'Public Sub Added()\nEnd Sub\n');
+    p.forms[0].code += 'Public Sub Added()\nEnd Sub\n';
     vi.advanceTimersByTime(100);
     expect(ix.module('Form1')!.symbols.some(s => s.name === 'Added')).toBe(false);
     vi.advanceTimersByTime(250);
@@ -108,7 +140,8 @@ describe('symbol index', () => {
 
   test('an unclosed last Sub still has its parameter and locals from the lines inside it', () => {
     const code = 'Private Sub Typing(ByVal n As Long)\n  Dim total As Long\n  total = n\n  ';
-    const ix = new ProjectIndex(() => project(code));
+    const p = project(code);
+    const ix = new ProjectIndex(() => p);
     expect(ix.module('Form1')!.procs[0]).toMatchObject({ name: 'Typing', line: 1, endLine: 4 });
     expect(ix.resolveName('Form1', 3, 'total')).toMatchObject({ kind: 'variable', type: 'Long' });
     expect(ix.resolveName('Form1', 3, 'n')).toMatchObject({ kind: 'parameter' });
@@ -121,7 +154,8 @@ describe('symbol index', () => {
     expect(idx.procs[0].locals.map(l => l.name)).toEqual(['x', 'a1']);
     expect(idx.procs[1].locals.map(l => l.name)).toEqual(['y', 'b1']);
     expect(idx.symbols.filter(s => s.kind === 'procedure').map(s => s.name)).toEqual(['A', 'B']);
-    const ix = new ProjectIndex(() => project(code));
+    const p = project(code);
+    const ix = new ProjectIndex(() => p);
     expect(ix.resolveName('Form1', 5, 'b1')).toBeDefined();
     expect(ix.resolveName('Form1', 5, 'a1')).toBeUndefined();
     expect(ix.resolveName('Form1', 2, 'a1')).toBeDefined();
@@ -130,7 +164,7 @@ describe('symbol index', () => {
   test('named() is inScope() filtered by name, through maps that are remade only when a module is re-indexed', () => {
     const mod = 'Public Shared As Long\nPrivate Hidden As Long\nPublic count As Long\nPublic Sub Go()\nEnd Sub\n';
     const other = { id: 'm2', name: 'Mod2', code: 'Public Shared As String\nPublic Sub Mod1()\nEnd Sub\n' };
-    let p = project(FORM, mod, {});
+    const p = project(FORM, mod, {});
     p.modules.push(other, { id: 'k', name: 'Class1', code: 'Public Shared As Long', kind: 'class' });
     const spy = vi.fn(indexModule);
     const ix = new ProjectIndex(() => p, undefined, spy);
@@ -144,7 +178,7 @@ describe('symbol index', () => {
     ix.resolveName('Form1', 1, 'Shared');
     expect(spy.mock.calls.length).toBe(calls);                       // nothing re-indexed between lookups
     // a module's change reaches the Public names
-    p = { ...p, modules: p.modules.map(m => (m.name === 'Mod1' ? { ...m, code: 'Public Fresh As Long\n' } : m)) };
+    p.modules[0].code = 'Public Fresh As Long\n';
     vi.advanceTimersByTime(400);
     expect(ix.resolveName('Form1', 1, 'Fresh')).toMatchObject({ module: 'Mod1' });
     expect(ix.resolveName('Form1', 1, 'Shared')).toMatchObject({ module: 'Mod2' });
