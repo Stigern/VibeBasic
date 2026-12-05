@@ -605,8 +605,17 @@ async function converse<A extends { notes: string[]; problems: string[] }>(
      * looped again in the same place (live, qwen38-27b), and the picture is what sets the loop off.
      */
     let afterLoop = false;
-    const prepared = () => {
+    interface PreparedRequest {
+      source: ChatMessage[];
+      maxPictures: number;
+      messages: ChatMessage[];
+      outputLimit?: number;
+    }
+    let preparedRequest: PreparedRequest | undefined;
+    const prepared = (): PreparedRequest => {
       const max = !afterLoop && picturesOn(settings) ? pictureLimit.get(server) ?? MAX_PICTURES : 0;
+      // Same messages keep any prompt-specific limit through format or transport retries.
+      if (preparedRequest?.source === current && preparedRequest.maxPictures === max) return preparedRequest;
       const messages = limitPictures(current, max);
       // Match the same newest-first positions as limitPictures, not URLs: separate attachments may have identical pixels.
       let remaining = max;
@@ -619,31 +628,34 @@ async function converse<A extends { notes: string[]; problems: string[] }>(
           imageWarnings.add(`Image omitted from one or more requests: ${name ? `reference ${name}` : 'current or proposed form picture'}. The model could not use that image in those requests.`);
         }
       }
-      return messages;
+      preparedRequest = { source: current, maxPictures: max, messages };
+      return preparedRequest;
     };
-    /**
-     * Every attempt keeps the user's output cap (lowered to fit the context). A budget rejection stops for review; it is never retried without a limit.
-     */
-    const capped = async (messages: ChatMessage[], x: AiChatOptions, m: AiLogMode): Promise<string> => {
+    /** Every attempt sends a cap, lowered to fit the estimated context and any limit reported by the server. */
+    const capped = async (request: PreparedRequest, x: AiChatOptions, m: AiLogMode): Promise<string> => {
+      const { messages } = request;
       if (++attempts > MAX_ATTEMPTS) throw new Error('The AI request stopped after four attempts. Review the AI settings before trying again.');
       const fit = outputCap(settings.maxTokens ?? 65536, settings.contextTokens, messages.reduce((n, y) => n + contentChars(y.content), 0));
-      // a cloud API that named a lower output limit in this session gets that limit
-      const maxTokens = Math.min(fit, learnedOutputLimit(server) ?? fit);
+      const maxTokens = Math.min(fit, learnedOutputLimit(server) ?? fit, request.outputLimit ?? fit);
       // a level the server does not take goes as the nearest one it does (learnt from its 400, kept for the session)
       const sent = effortFor(settings.baseUrl, level);
       try { return await attempt(messages, sent, { ...x, ...penalties, maxTokens }, m, partial); }
       catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         if (o.signal?.aborted || classifyAiError(message) === 'output_limit') throw e;
-        if (retryEffort(settings.baseUrl, sent, message)) return capped(messages, x, 'retry');
-        if (retryOutputLimit(server, maxTokens, message) !== undefined) return capped(messages, x, 'retry');
-        if (penalties.presencePenalty !== undefined && rejectsPenalties(message)) { noPenalties.add(server); penalties = {}; return capped(messages, x, 'retry'); }
+        if (retryEffort(settings.baseUrl, sent, message)) return capped(request, x, 'retry');
+        const limit = retryOutputLimit(server, maxTokens, message);
+        if (limit !== undefined) {
+          request.outputLimit = limit;
+          return capped(request, x, 'retry');
+        }
+        if (penalties.presencePenalty !== undefined && rejectsPenalties(message)) { noPenalties.add(server); penalties = {}; return capped(request, x, 'retry'); }
         throw e;
       }
     };
-    const plain = async (messages: ChatMessage[], m: AiLogMode): Promise<string> => {
+    const plain = async (request: PreparedRequest, m: AiLogMode): Promise<string> => {
       const so = co.structured;
-      if (so === undefined || free || afterLoop || noStructuredOutput.has(server)) return capped(messages, o, m);
+      if (so === undefined || free || afterLoop || noStructuredOutput.has(server)) return capped(request, o, m);
       const field = settings.serverKind === 'vllm' ? { structuredOutputs: so.structuredOutputs } : { responseFormat: so.responseFormat };
       // the whitespace runaway is stopped as soon as it shows, not at max_tokens
       const inner = new AbortController();
@@ -654,23 +666,23 @@ async function converse<A extends { notes: string[]; problems: string[] }>(
         o.onDelta?.(k, t);
         if (!runaway && k === 'content' && isWhitespaceRunaway(partial.content)) { runaway = true; inner.abort(); }
       };
-      try { return await capped(messages, { ...o, ...field, signal: inner.signal, onDelta }, m); }
+      try { return await capped(request, { ...o, ...field, signal: inner.signal, onDelta }, m); }
       catch (e) {
         // Structured output failed (rejected, or the whitespace runaway): once more at once without it, and never again for this server and model.
         const message = e instanceof Error ? e.message : String(e);
         if (o.signal?.aborted || message === AI_CUT_OFF || !(runaway || rejectsStructuredOutput(message))) throw e;
         noStructuredOutput.add(server);
-        return capped(messages, o, 'retry');
+        return capped(request, o, 'retry');
       }
       finally { o.signal?.removeEventListener('abort', relay); }
     };
     /** A refused picture: with fewer pictures when the server named its limit, else without any for the rest of the session. */
     const once = async (m: AiLogMode): Promise<string> => {
-      const messages = prepared();
-      try { return await plain(messages, m); }
+      const request = prepared();
+      try { return await plain(request, m); }
       catch (e) {
         const message = e instanceof Error ? e.message : String(e);
-        if (o.signal?.aborted || classifyAiError(message) === 'output_limit' || !hasPictures(messages) || !refusesPicture(message)) throw e;
+        if (o.signal?.aborted || classifyAiError(message) === 'output_limit' || !hasPictures(request.messages) || !refusesPicture(message)) throw e;
         const limit = /at most (\d+) image/i.exec(message);
         if (limit && Number(limit[1]) > 0) pictureLimit.set(server, Number(limit[1]));
         else noVision.add(server);

@@ -49,9 +49,9 @@ const GOOD = '```vb\nPrivate Sub Command1_Click()\n    MsgBox "Hi"\nEnd Sub\n```
 const BAD_SYNTAX = '```vb\nPrivate Sub Command1_Click()\n    If x Then\nEnd Sub\n```';
 const opts = (b: { aiChat: ReturnType<typeof vi.fn> }, i: number) => b.aiChat.mock.calls[i][5];
 
-async function askForm(b: Backend) {
+async function askForm(b: Backend, prompt = 'x') {
   const p = askAi(ide('designer'), b, { codeWindowFor: () => null });
-  await enterPrompt('x');
+  await enterPrompt(prompt);
   await vi.waitFor(() => expect(text()).toContain('AI Suggestion'));
   click('Cancel');
   await p;
@@ -86,6 +86,24 @@ test('a 400 about structured_outputs on vLLM falls back the same way', async () 
   expect(opts(b, 1).structuredOutputs).toBeUndefined();
   await askForm(b);
   expect(opts(b, 2).structuredOutputs).toBeUndefined();
+});
+
+test('the vLLM context cap survives retries of the same messages and expires for a new prompt', async () => {
+  let calls = 0;
+  const b = fakeBackend({ model: 'vllm-context-fallback', serverKind: 'vllm' }, async (...a: any[]) => {
+    if (++calls === 1) throw new Error('The AI server answered 400 Bad Request: max_tokens is too large: 65536. Maximum context is 32768 tokens with 32000 input tokens (65536 > 32768 - 32000).');
+    if (a[5]?.structuredOutputs) throw new Error('The AI server answered 400 Bad Request: Grammar error: Invalid type');
+    return OPS;
+  });
+  await askForm(b);
+  expect(b.aiChat.mock.calls.map(c => c[5].maxTokens)).toEqual([65536, 768, 768]);
+  expect(b.aiChat.mock.calls[1][3]).toEqual(b.aiChat.mock.calls[0][3]);
+  expect(b.aiChat.mock.calls[2][3]).toEqual(b.aiChat.mock.calls[0][3]);
+  expect(opts(b, 1).structuredOutputs).toBeDefined();
+  expect(opts(b, 2).structuredOutputs).toBeUndefined();
+
+  await askForm(b, 'a shorter form request');
+  expect(b.aiChat.mock.calls.slice(3).map(c => c[5].maxTokens)).toEqual([65536]);
 });
 
 test('length termination is not retried even for structured whitespace output', async () => {

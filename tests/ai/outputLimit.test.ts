@@ -10,6 +10,8 @@ import { newControl, newProject } from '../../src/model/controls';
 
 const DEEPSEEK_400 = 'The AI server answered 400 Bad Request: Invalid max_tokens value, the valid range of max_tokens is [1, 8192]';
 
+const VLLM_CONTEXT_400 = "The AI server answered 400 Bad Request: 'max_tokens' or 'max_completion_tokens' is too large: 65536. This model's maximum context length is 32768 tokens and your request has 32000 input tokens (65536 > 32768 - 32000).";
+
 beforeEach(() => resetOutputLimits());
 afterEach(() => { document.body.innerHTML = ''; });
 
@@ -34,6 +36,16 @@ test('a limit is learnt per server and model, and only when it is lower than wha
   expect(retryOutputLimit('https://api.deepseek.com/v1|deepseek-chat', 65536, DEEPSEEK_400)).toBe(8192);
   expect(learnedOutputLimit('https://api.deepseek.com/v1|deepseek-chat')).toBe(8192);
   expect(learnedOutputLimit('https://api.deepseek.com/v1|deepseek-reasoner')).toBeUndefined();
+});
+
+test('a prompt-specific context limit can be retried without changing a learned model cap', () => {
+  const server = 'http://local/v1|model';
+  expect(retryOutputLimit(server, 65536, VLLM_CONTEXT_400)).toBe(768);
+  expect(learnedOutputLimit(server)).toBeUndefined();
+
+  expect(retryOutputLimit(server, 65536, DEEPSEEK_400)).toBe(8192);
+  expect(retryOutputLimit(server, 8192, VLLM_CONTEXT_400.replaceAll('65536', '8192'))).toBe(768);
+  expect(learnedOutputLimit(server)).toBe(8192);
 });
 
 const btn = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('.dlg98 button')].find(b => b.textContent === label);

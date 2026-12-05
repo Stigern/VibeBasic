@@ -11,12 +11,15 @@
  * - vLLM: "... is too large: 65536. This model's maximum context length is 32768 tokens and your request has 1200 input
  *   tokens (65536 > 32768 - 1200)."
  */
-export function serverOutputLimit(message: string): number | undefined {
+function parseOutputLimit(message: string): { tokens: number; requestOnly: boolean } | undefined {
   if (!/\b(400|422)\b/.test(message) || !/max_tokens|max_completion_tokens|max_new_tokens|output tokens|completion tokens/i.test(message)) return undefined;
   const num = (s: string) => Number(s.replace(/[,_]/g, ''));
   const n = '(\\d[\\d,_]*)';
   const context = new RegExp(`\\(\\s*${n}\\s*>\\s*${n}\\s*-\\s*${n}\\s*\\)`).exec(message);
-  if (context) return valid(num(context[2]) - num(context[3]));
+  if (context) {
+    const tokens = valid(num(context[2]) - num(context[3]));
+    return tokens === undefined ? undefined : { tokens, requestOnly: true };
+  }
   const patterns = [
     new RegExp(`range of \\S+ is \\[\\s*\\d+\\s*,\\s*${n}\\s*\\]`, 'i'),
     new RegExp(`at most \`?${n}`, 'i'),
@@ -27,28 +30,33 @@ export function serverOutputLimit(message: string): number | undefined {
   ];
   for (const p of patterns) {
     const m = p.exec(message);
-    if (m) return valid(num(m[m.length - 1]));
+    if (m) {
+      const tokens = valid(num(m[m.length - 1]));
+      return tokens === undefined ? undefined : { tokens, requestOnly: false };
+    }
   }
   return undefined;
 }
 
 const valid = (x: number): number | undefined => Number.isFinite(x) && x >= 1 ? Math.floor(x) : undefined;
 
-/** "baseUrl|model" → the output limit its server named in this session. */
+export const serverOutputLimit = (message: string): number | undefined => parseOutputLimit(message)?.tokens;
+
+/** "baseUrl|model" → the model-wide output limit its server named in this session. */
 const limits = new Map<string, number>();
 
 /** The limit learnt for this server and model, if any. */
 export const learnedOutputLimit = (server: string): number | undefined => limits.get(server);
 
 /**
- * Learns the limit from a refused request that sent `sent` tokens: the lower limit to retry with, or undefined when the
- * message names none or it would not be lower (so a retry could not help).
+ * Returns the lower limit to retry with and remembers it for the session when it applies to the whole model.
+ * Returns undefined when the error names no limit or the named limit would not lower the previous budget.
  */
 export function retryOutputLimit(server: string, sent: number, message: string): number | undefined {
-  const limit = serverOutputLimit(message);
-  if (limit === undefined || limit >= sent) return undefined;
-  limits.set(server, limit);
-  return limit;
+  const limit = parseOutputLimit(message);
+  if (!limit || limit.tokens >= sent) return undefined;
+  if (!limit.requestOnly) limits.set(server, Math.min(limit.tokens, limits.get(server) ?? limit.tokens));
+  return limit.tokens;
 }
 
 /** Forgets every learnt limit (tests). */
