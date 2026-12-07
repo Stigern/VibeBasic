@@ -163,6 +163,9 @@ async function askDebug(p: ReturnType<typeof adder>, b: Backend, prompt: string,
   const box = document.querySelector('.ai-prompt') as HTMLTextAreaElement;
   box.value = prompt; box.dispatchEvent(new Event('input'));
   if (probes !== undefined) { const sel = document.querySelector('.ai-probes') as HTMLSelectElement; sel.value = probes; sel.dispatchEvent(new Event('change')); }
+  // Exercise the model's explicit PROBE independently of automatic runs.
+  const automaticRun = document.querySelector<HTMLInputElement>('.ai-debug input[type=checkbox]')!;
+  if (automaticRun.checked) automaticRun.click();
   btn('Ask AI')!.click();
   return done;
 }

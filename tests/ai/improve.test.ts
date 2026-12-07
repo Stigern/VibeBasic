@@ -16,7 +16,7 @@ import { setCodeCmd } from '../../src/model/commands';
 import { newProject } from '../../src/model/controls';
 import { parseProject } from '../../src/model/serialize';
 
-afterEach(() => { document.body.innerHTML = ''; });
+afterEach(() => { vi.useRealTimers(); document.body.innerHTML = ''; });
 
 const T = (name: string): PlanTest => ({ name, steps: [{ click: 'cmdGo' }], expect: [{ control: 'lblOut', shows: name }] });
 
@@ -138,15 +138,17 @@ function setupJudging(o: Partial<ImproveChoices> = {}) {
 }
 
 test('Cancel during judging keeps the earlier round without applying or saving the current round', async () => {
+  vi.useFakeTimers();
   const { ide, form, backend, chat, run } = setupJudging({ rounds: 2, snapshots: true });
-  ide.filePath = '/projects/Judging.vbb';
+  ide.filePath = '/judging/Judging.vbb';
   chat.mockResolvedValueOnce('BEST: 2')
     .mockResolvedValueOnce(proposalReply('Current first'))
     .mockResolvedValueOnce(proposalReply('Current second'))
     .mockImplementationOnce(() => new Promise(() => {}));
+  const result = run();
   try {
-    const result = run();
-    await vi.waitFor(() => expect(chat).toHaveBeenCalledTimes(6));
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(chat).toHaveBeenCalledTimes(6);
     const judgeDialog = [...document.querySelectorAll('.dlg98')].find(el => el.textContent?.includes('Comparing 2 attempts'))!;
     const cancel = [...judgeDialog.querySelectorAll('button')].find(el => el.textContent === 'Cancel')!;
     cancel.click();
@@ -155,21 +157,27 @@ test('Cancel during judging keeps the earlier round without applying or saving t
     expect(chat.mock.calls[5][5]?.signal?.aborted).toBe(true);
     expect(form.props.Caption).toBe('Second attempt');
     expect(ide.stack.depth).toBe(1);
-    const { dirs: [dir] } = await backend.listDir('/projects/Improve');
-    const path = `/projects/Improve/${dir}`;
+    const { dirs: [dir] } = await backend.listDir('/judging/Improve');
+    const path = `/judging/Improve/${dir}`;
     expect((await backend.listDir(path)).files.map(file => file.name)).toEqual(['log.txt', 'report.html', 'round-00.vbb', 'round-01.vbb']);
     expect(parseProject(await backend.readTextFile(`${path}/round-01.vbb`)).forms[0].props.Caption).toBe('Second attempt');
-  } finally { localStorage.clear(); }
+  } finally {
+    [...document.querySelectorAll<HTMLButtonElement>('.dlg98 button')].find(b => b.textContent === 'Cancel')?.click();
+    await vi.advanceTimersByTimeAsync(2_000);
+    localStorage.clear();
+  }
 });
 
 test.each(['resolves', 'rejects'])('Cancel stops the round when the judge request %s as the button is pressed', async outcome => {
+  vi.useFakeTimers();
   const { ide, chat, run } = setupJudging();
   let finish!: () => void;
   chat.mockImplementationOnce(() => new Promise((resolve, reject) => {
     finish = outcome === 'resolves' ? () => resolve('BEST: 2') : () => reject(new Error('Provider unavailable'));
   }));
   const result = run();
-  await vi.waitFor(() => expect(chat).toHaveBeenCalledTimes(3));
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(chat).toHaveBeenCalledTimes(3);
   const judgeDialog = [...document.querySelectorAll('.dlg98')].find(el => el.textContent?.includes('Comparing 2 attempts'))!;
   const cancel = [...judgeDialog.querySelectorAll('button')].find(el => el.textContent === 'Cancel')!;
   let pressedWhileOpen = false;
@@ -195,11 +203,13 @@ test('programmatic cleanup closes the judging dialog without marking it cancelle
 });
 
 test('a judge reply cannot apply a change to a project opened during judging', async () => {
+  vi.useFakeTimers();
   const { ide, chat, run } = setupJudging();
   let answer!: (s: string) => void;
   chat.mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
   const result = run();
-  await vi.waitFor(() => expect(chat).toHaveBeenCalledTimes(3));
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(chat).toHaveBeenCalledTimes(3);
   const replacement = structuredClone(ide.project);
   replacement.forms[0].props.Caption = 'Replacement project';
   ide.setProject(replacement);
