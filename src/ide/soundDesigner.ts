@@ -35,6 +35,7 @@ export const SLIDERS: readonly SliderDef[] = [
   { key: 'crush', label: 'Crush', min: 0, max: 1 },
   { key: 'volume', label: 'Volume', min: 0, max: 1 },
 ];
+const TUNE_UNSUPPORTED = new Set(['slide', 'attack', 'release']);
 const STEPS = 1000;
 const toPos = (d: SliderDef, v: number): number => {
   const t = d.log ? Math.log(v / d.min) / Math.log(d.max / d.min) : (v - d.min) / (d.max - d.min);
@@ -230,6 +231,7 @@ export async function editSounds(env: CustomEditorEnv): Promise<void> {
     preset.value = p;
     wave.value = r.spec.wave;
     for (const s of sliders) {
+      s.input.disabled = PRESETS[p].notes !== undefined && TUNE_UNSUPPORTED.has(s.d.key);
       const v = sliderValue(s.d, r.spec, p);
       s.input.value = String(toPos(s.d, v));
       s.value.textContent = String(Number(v.toPrecision(3)));

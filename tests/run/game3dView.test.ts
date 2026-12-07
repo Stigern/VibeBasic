@@ -136,6 +136,24 @@ describe('Game3DView engine', () => {
     expect(e.raised.filter(r => r[0] === 'Arrived')).toHaveLength(1);
   });
 
+  test('MoveTo waits to raise Arrived until a Solid wall no longer blocks its target', async () => {
+    const e = engine();
+    const wall = await e.add('wall', 'box:1x20x20', 0, 1, 0);
+    set(wall, 'Solid', true);
+    const p = await e.add('p', 'cube:1', -1, 1, 0);
+    await p.callMethod('MoveTo', [-0.9, 1, 0, 10]);
+    await e.step();
+    expect(get(p, 'X')).toBe(-1);
+    expect(e.raised.some(([event]) => event === 'Arrived')).toBe(false);
+    expect(get(p, 'Moving')).toBe(true);
+    await wall.callMethod('Remove', []);
+    await e.step();
+    await e.step();
+    expect(get(p, 'X')).toBe(-0.9);
+    expect(get(p, 'Moving')).toBe(false);
+    expect(e.raised.filter(([event]) => event === 'Arrived')).toEqual([['Arrived', [p]]]);
+  });
+
   test('Collision once when two objects start to overlap (balls as balls); Touching and Overlaps', async () => {
     const e = engine();
     const a = await e.add('player', 'sphere:0.5', 0, 1, 0);
@@ -171,6 +189,45 @@ describe('Game3DView engine', () => {
     await car.callMethod('Remove', []);
     expect(get(wheel, 'Removed')).toBe(true);
     expect(await e.call('Count')).toBe(0);
+  });
+
+  test('turning a sphere does not enlarge its collision radius', async () => {
+    const e = engine();
+    const a = await e.add('a', 'sphere:1', 0, 1, 0);
+    const b = await e.add('b', 'sphere:1', 2.3, 1, 0);
+    await e.step();
+    set(a, 'Yaw', 45);
+    expect(await a.callMethod('Overlaps', [b])).toBe(false);
+    expect(await a.callMethod('Touching', ['b'])).toBe(Nothing);
+    await e.step();
+    expect(e.raised.filter(([name]) => name === 'Collision')).toEqual([]);
+    set(b, 'X', 1.9);
+    await e.step();
+    expect(e.raised.filter(([name]) => name === 'Collision')).toEqual([['Collision', [a, b]]]);
+  });
+
+  test('Collision skips objects separated chiefly in depth, even in widely spaced lanes', async () => {
+    const e = engine();
+    for (let i = 0; i < 100; i++) await e.add('orb', 'sphere:1', (i % 2) * 1000000, 0, i * 4);
+    const hypot = vi.spyOn(Math, 'hypot');
+    try {
+      await e.step();
+      expect(e.raised.map(([event]) => event)).toEqual(['Tick']);
+      expect(hypot.mock.calls.length).toBeLessThan(500);
+    } finally { hypot.mockRestore(); }
+  });
+
+  test('Collision keeps creation order after sweeping by depth', async () => {
+    const e = engine();
+    const a = await e.add('a', 'sphere:2', 0, 0, 3);
+    const b = await e.add('b', 'sphere:2', 0, 0, 0);
+    const c = await e.add('c', 'sphere:2', 0, 0, 1);
+    for (let i = 0; i < 10; i++) await e.add('apart', 'sphere:1', 0, 0, 20 + i * 4);
+    await e.step();
+    await e.step();
+    expect(e.raised.filter(([event]) => event === 'Collision')).toEqual([
+      ['Collision', [a, b]], ['Collision', [a, c]], ['Collision', [b, c]],
+    ]);
   });
 
   test('Objects, Object, Count, Nearest, Remove and Clear by name or tag', async () => {

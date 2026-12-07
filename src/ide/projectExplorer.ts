@@ -58,7 +58,7 @@ export function addModule(ide: IdeState, env?: DesignerEnv, kind?: 'class'): voi
   if (env) openCodeWindow(ide, m.id, env);
 }
 
-/** Removes a form or module (undoable). The last form cannot be removed; removing the startup form makes the
+/** Removes a form, module or project sprite (undoable). The last form cannot be removed; removing the startup form makes the
  *  first remaining form the startup form. Open windows for the item close themselves on the 'project' event. */
 export function removeItem(ide: IdeState, id: string): void {
   if (ide.mode !== 'design') return;
@@ -86,13 +86,25 @@ export function removeItem(ide: IdeState, id: string): void {
   ide.emit('selection');
 }
 
+/** The target and display name of Project > Remove. Sprites have no active designer or code view. */
+export function projectRemoveTarget(ide: IdeState): { id: string; name: string } | null {
+  const selected = ide.explorerItemId;
+  const sprite = spriteOfItem(selected);
+  if (selected && sprite !== null && namedLook(ide.project.sprites, sprite) !== undefined) {
+    return { id: selected, name: `@${sprite}` };
+  }
+  const id = ide.currentItemId();
+  const item = ide.project.forms.find(f => f.id === id) ?? ide.project.modules.find(m => m.id === id);
+  return item ? { id: item.id, name: item.name } : null;
+}
+
 /** Registers addForm / addMdiForm / addModule / removeItem (removes the selected item, else the active one). */
 export function registerProjectActions(ide: IdeState, actions: IdeActions, env: DesignerEnv): void {
   actions.addForm = () => addForm(ide, env);
   actions.addMdiForm = () => addForm(ide, env, true);
   actions.addModule = () => addModule(ide, env);
   actions.addClassModule = () => addModule(ide, env, 'class');
-  actions.removeItem = (id?: string) => { const t = id ?? ide.currentItemId(); if (t) removeItem(ide, t); };
+  actions.removeItem = (id?: string) => { const t = id ?? projectRemoveTarget(ide)?.id; if (t) removeItem(ide, t); };
 }
 
 export function createProjectExplorer(host: HTMLElement, ide: IdeState, env?: DesignerEnv): ProjectExplorer {
@@ -149,7 +161,7 @@ export function createProjectExplorer(host: HTMLElement, ide: IdeState, env?: De
 
   // what the tree shows: a command that changes none of it (most of them) keeps the rows
   const shownKey = () => JSON.stringify([fileLabel(), flat, ide.project.forms.map(f => [f.id, f.name]),
-    ide.project.modules.map(m => [m.id, m.name, m.kind]), projectSprites(ide.project).map(([n]) => n)]);
+    ide.project.modules.map(m => [m.id, m.name, m.kind]), projectSprites(ide.project)]);
   let lastKey = '';
   function render(): void {
     lastKey = shownKey();

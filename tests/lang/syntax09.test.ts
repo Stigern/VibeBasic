@@ -17,6 +17,19 @@ async function run(main: string, extra: SourceModule[] = [], opts: ProgramOption
 }
 const out = async (main: string, extra: SourceModule[] = [], opts: ProgramOptions = {}) => (await run(main, extra, opts)).lines();
 
+it('accepts hour-only AM/PM date literals alongside file numbers', async () => {
+  expect(await out(lines(
+    'Sub Main()',
+    '  Open "scratch.txt" For Output As #1',
+    '  Print #1, Hour(#1 PM#); Hour(#12AM#)',
+    '  Close #1',
+    '  Open "scratch.txt" For Input As #1',
+    '  Debug.Print Input(7, #1)',
+    '  Close #1',
+    'End Sub',
+  ))).toEqual([' 13  0 ']);
+});
+
 describe('A2 syntax', () => {
   it('TypeOf for a class, Collection and Nothing, with Not and in expressions', async () => {
     expect(await out(lines(

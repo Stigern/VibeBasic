@@ -269,7 +269,8 @@ export class RecordsetObject implements VBObject {
   private deleted = false;
   /** 0 none, 1 Edit, 2 AddNew. */
   private editMode = 0;
-  private buffer = new Map<number, DbValue>();
+  /** A new map marks a new edit. Each field assignment has its own entry, even when the value is the same. */
+  private buffer = new Map<number, { value: DbValue }>();
   private noMatch = false;
   private lastModified: number | null = null;
   private closed = false;
@@ -278,6 +279,7 @@ export class RecordsetObject implements VBObject {
   private rowIdentity: RowIdentity | null = null;
   private readonly fields = new FieldsObject(this);
   owner: RecordsetOwner | undefined;
+  private readonly observers = new Set<(kind: 'rows' | 'reposition') => void>();
 
   private constructor(private db: DbConnection | null, private src: string, private opts: RecordsetOptions) {
     this.flavor = opts.flavor;
@@ -345,7 +347,7 @@ export class RecordsetObject implements VBObject {
     const all = this.maxRecords > 0 ? res.rows.slice(0, this.maxRecords) : res.rows;
     this.base = all.map(r => ({ rowid: writable ? exactRowid(r[count]) : null, bm: ++bookmarkSeq, values: r.slice(0, count) }));
     this.editMode = 0;
-    this.buffer.clear();
+    this.buffer = new Map();
     this.applyView(false);
   }
 
@@ -412,8 +414,8 @@ export class RecordsetObject implements VBObject {
     if (kind === 'filter') this.filter = typeof value === 'string' && value.trim() !== '' ? value : 0;
     else this.sortSpec = toStr(value);
     try { this.applyView(false); } catch (e) { [this.filter, this.sortSpec] = old; this.applyView(true); throw e; }
-    this.owner?.rowsChanged(this);
-    await this.owner?.after(this, ACT.bookmark, true);
+    this.notifyRows();
+    await this.notifyAfter(ACT.bookmark, true);
   }
 
   /** Clone [LockType]: another current record over the same records (not filtered or sorted). */
@@ -477,6 +479,12 @@ export class RecordsetObject implements VBObject {
   get recordCount(): number { return this.rows.length; }
   get position(): number { return this.pos; }
   get mode(): number { return this.editMode; }
+  /** Identity of the current record or the pending AddNew buffer, for callers that await callbacks before updating. */
+  get updateTarget(): number | object | null {
+    if (this.closed) return null;
+    if (this.editMode === 2) return this.buffer;
+    return this.hasCurrent ? this.bookmarkAt(this.pos) : null;
+  }
   get bof(): boolean { return this.rows.length === 0 || this.pos < 0; }
   get eof(): boolean { return this.rows.length === 0 || this.pos >= this.rows.length; }
   /** A record is current (not BOF / EOF, not deleted). */
@@ -493,9 +501,26 @@ export class RecordsetObject implements VBObject {
     return this.rows[this.pos];
   }
 
+  /** Observe changes without taking over the owner's binding and validation events. */
+  observe(change: (kind: 'rows' | 'reposition') => void): () => void {
+    this.observers.add(change);
+    return () => { this.observers.delete(change); };
+  }
+
+  private notifyRows(): void {
+    this.owner?.rowsChanged(this);
+    for (const change of this.observers) change('rows');
+  }
+
+  private async notifyAfter(action: number, moved: boolean): Promise<void> {
+    await this.owner?.after(this, action, moved);
+    for (const change of this.observers) change('reposition');
+  }
+
   /** The values of every record as VB values (DataGrid, DataList), in record order. */
   rowValues(): VBValue[][] {
-    return this.rows.map(r => r.values.map((v, i) => toVB(v, this.kindOf(i))));
+    const kinds = this.columns.map((_, i) => this.kindOf(i));
+    return this.rows.map(r => r.values.map((v, i) => toVB(v, kinds[i])));
   }
 
   /** The kind of a column; an expression column takes it from its first value. */
@@ -526,9 +551,10 @@ export class RecordsetObject implements VBObject {
   /** The field's value: the edit buffer during Edit / AddNew, else the current record (3021 when there is none). */
   fieldValue(i: number): VBValue {
     this.checkOpen();
-    if (this.editMode === 2) return this.buffer.has(i) ? toVB(this.buffer.get(i)!, this.columns[i].kind) : Null;
+    const pending = this.buffer.get(i);
+    if (this.editMode === 2) return pending ? toVB(pending.value, this.columns[i].kind) : Null;
     const r = this.current();
-    return toVB(this.buffer.has(i) ? this.buffer.get(i)! : r.values[i], this.kindOf(i));
+    return toVB(pending ? pending.value : r.values[i], this.kindOf(i));
   }
 
   /** The value as stored (Field.OriginalValue). */
@@ -561,7 +587,7 @@ export class RecordsetObject implements VBObject {
       this.current();
       this.editMode = 1;
     }
-    this.buffer.set(i, toDb(value, this.columns[i].kind));
+    this.buffer.set(i, { value: toDb(value, this.columns[i].kind) });
   }
 
   /** Values by field name into the edit buffer, starting an Edit when none is in progress (the bound controls' changes). */
@@ -573,8 +599,26 @@ export class RecordsetObject implements VBObject {
       const i = this.columns.findIndex(c => c.name.toLowerCase() === name.toLowerCase());
       if (i < 0) throw new VBRuntimeError(3265);
       if (this.columns[i].target === null) throw new VBRuntimeError(3164);
-      this.buffer.set(i, toDb(v, this.columns[i].kind));
+      this.buffer.set(i, { value: toDb(v, this.columns[i].kind) });
     }
+  }
+
+  /** Stages a cell for DataGrid callbacks, which may abandon the edit after code has changed the cursor or binding. */
+  stageCell(name: string, value: VBValue): { isPending(): boolean; undo(): void } {
+    const buffer = this.buffer, wasEditing = this.editMode !== 0;
+    const field = this.columns.findIndex(c => c.name.toLowerCase() === name.toLowerCase());
+    const previous = buffer.get(field);
+    this.setValues(new Map([[name, value]]));
+    const staged = buffer.get(field);
+    const isPending = () => this.buffer === buffer;
+    return {
+      isPending,
+      undo: () => {
+        if (!isPending() || buffer.get(field) !== staged) return;
+        if (previous === undefined) buffer.delete(field); else buffer.set(field, previous);
+        if (!wasEditing && buffer.size === 0) this.editMode = 0;
+      },
+    };
   }
 
   /** setValues, then the record is saved (a move with changed bound controls, Data1.UpdateRecord). */
@@ -601,12 +645,12 @@ export class RecordsetObject implements VBObject {
 
   /** Writes the edit buffer: INSERT for AddNew, UPDATE of the changed fields for Edit. The edit stays when it fails. */
   private async commit(): Promise<void> {
-    const entries = [...this.buffer.entries()];
+    const entries = Array.from(this.buffer, ([i, entry]): [number, DbValue] => [i, entry.value]);
     if (this.memory) this.commitMemory(entries);
     else await this.commitSql(entries);
     this.editMode = 0;
-    this.buffer.clear();
-    this.owner?.rowsChanged(this);
+    this.buffer = new Map();
+    this.notifyRows();
   }
 
   /** A disconnected recordset: the record changes only in memory. */
@@ -660,7 +704,7 @@ export class RecordsetObject implements VBObject {
   private async settle(): Promise<void> {
     if (this.editMode === 0) return;
     if (this.flavor === 'ado' && !this.dropEmptyAdd()) await this.commit();
-    else { this.editMode = 0; this.buffer.clear(); }
+    else { this.editMode = 0; this.buffer = new Map(); }
   }
 
   /** AddNew without a value set: the new record is dropped (true), as VB6 does on a move or an Unload. */
@@ -681,7 +725,7 @@ export class RecordsetObject implements VBObject {
     const p = target();
     this.pos = Math.max(-1, Math.min(this.rows.length, p));
     this.deleted = false;
-    await this.owner?.after(this, action, true);
+    await this.notifyAfter(action, true);
   }
 
   /** After Delete the next record is the one that took the deleted one's place. */
@@ -872,7 +916,7 @@ export class RecordsetObject implements VBObject {
         this.checkWritable();
         this.current();
         this.editMode = 1;
-        this.buffer.clear();
+        this.buffer = new Map();
         return Empty;
       }
       case 'update': {   // Update [Fields, Values]
@@ -913,8 +957,9 @@ export class RecordsetObject implements VBObject {
     const from = this.pos, n = Math.max(0, Math.min(want < 0 ? Infinity : want, this.rows.length - from));
     if (n === 0) throw new VBRuntimeError(3021);
     const out = new VBArray('Variant', [[0, this.columns.length - 1], [0, n - 1]]);
+    const kinds = this.columns.map((_, i) => this.kindOf(i));
     for (let r = 0; r < n; r++) {
-      for (let c = 0; c < this.columns.length; c++) out.set([c, r], toVB(this.rows[from + r].values[c], this.kindOf(c)));
+      for (let c = 0; c < kinds.length; c++) out.set([c, r], toVB(this.rows[from + r].values[c], kinds[c]));
     }
     await this.moveTo(ACT.bookmark, () => from + n);
     return out;
@@ -942,20 +987,22 @@ export class RecordsetObject implements VBObject {
     if (this.owner && !(await this.owner.before(this, ACT.addNew))) return;
     await this.settle();
     this.editMode = 2;
-    this.buffer.clear();
-    await this.owner?.after(this, ACT.addNew, true);
+    this.buffer = new Map();
+    await this.notifyAfter(ACT.addNew, true);
   }
 
-  private async update(): Promise<void> {
+  private async update(stillCurrent?: () => boolean): Promise<void> {
     this.checkOpen();
-    if (this.owner && !(await this.owner.before(this, ACT.update))) return;
+    const allowed = !this.owner || await this.owner.before(this, ACT.update);
+    if (stillCurrent && !stillCurrent()) return;
+    if (!allowed) return;
     if (this.editMode === 0) {
       if (this.flavor === 'dao') throw new VBRuntimeError(3020);
       return;
     }
     const added = this.editMode === 2;
     await this.commit();
-    await this.owner?.after(this, ACT.update, added);
+    await this.notifyAfter(ACT.update, added);
   }
 
   private async cancelUpdate(): Promise<void> {
@@ -966,8 +1013,8 @@ export class RecordsetObject implements VBObject {
     }
     const added = this.editMode === 2;
     this.editMode = 0;
-    this.buffer.clear();
-    await this.owner?.after(this, ACT.cancel, added);
+    this.buffer = new Map();
+    await this.notifyAfter(ACT.cancel, added);
   }
 
   private async deleteCurrent(): Promise<void> {
@@ -980,14 +1027,14 @@ export class RecordsetObject implements VBObject {
       if (!result.rowsAffected) throw staleRow();
     }
     this.editMode = 0;
-    this.buffer.clear();
+    this.buffer = new Map();
     const b = this.base.indexOf(row);
     if (b >= 0) this.base.splice(b, 1);
     const i = this.rows.indexOf(row);
     if (i >= 0) { this.rows.splice(i, 1); this.pos = i; }
     this.deleted = true;
-    this.owner?.rowsChanged(this);
-    await this.owner?.after(this, ACT.delete, false);
+    this.notifyRows();
+    await this.notifyAfter(ACT.delete, false);
   }
 
   /** The query again: the first record is current. */
@@ -995,8 +1042,8 @@ export class RecordsetObject implements VBObject {
     this.checkOpen();
     if (this.memory) return;
     await this.load();
-    this.owner?.rowsChanged(this);
-    await this.owner?.after(this, ACT.cancel, true);
+    this.notifyRows();
+    await this.notifyAfter(ACT.cancel, true);
   }
 
   async close(): Promise<void> {
@@ -1004,10 +1051,10 @@ export class RecordsetObject implements VBObject {
     if (this.owner && !(await this.owner.before(this, ACT.close))) return;
     this.closed = true;
     this.editMode = 0;
-    this.buffer.clear();
+    this.buffer = new Map();
     this.rows = [];
     this.base = [];
-    this.owner?.rowsChanged(this);
+    this.notifyRows();
   }
 
   /** Moves for the owner's own buttons and the DataGrid (the same events as code). */
@@ -1021,7 +1068,7 @@ export class RecordsetObject implements VBObject {
     }
   }
   startAddNew(): Promise<void> { return this.addNew(); }
-  saveEdit(): Promise<void> { return this.update(); }
+  saveEdit(stillCurrent?: () => boolean): Promise<void> { return this.update(stillCurrent); }
   remove(): Promise<void> { return this.deleteCurrent(); }
   /** Bookmark of record i (0-based). */
   bookmarkAt(i: number): number { return this.rows[i]?.bm ?? 0; }

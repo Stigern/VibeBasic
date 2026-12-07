@@ -722,6 +722,54 @@ describe('Solid sprites', () => {
   const get = (s: SpriteObject, n: string) => s.getMember(n, []);
   const set = (s: SpriteObject, n: string, v: VBValue) => s.setMember(n, [], v);
 
+  test('MoveTo keeps a blocked target pending and raises Arrived only when it reaches it', async () => {
+    const e = engine();
+    const wall = await e.add('wall', 'rect:10x200', 0, 0);
+    set(wall, 'Solid', true);
+    const p = await e.add('p', 'box:10', -10, 0);
+    p.callMethod('MoveTo', [-8, 0, 200]);
+    await e.step();
+    expect(get(p, 'X')).toBe(-10);
+    expect(e.raised.some(([event]) => event === 'Arrived')).toBe(false);
+    expect(get(p, 'Moving')).toBe(true);
+    wall.callMethod('Remove', []);
+    await e.step();
+    await e.step();
+    expect(get(p, 'X')).toBe(-8);
+    expect(get(p, 'Moving')).toBe(false);
+    expect(e.raised.filter(([event]) => event === 'Arrived')).toEqual([['Arrived', [p]]]);
+  });
+
+  test('a fast sprite hits the first thin wall even if that wall is created later', async () => {
+    const e = engine();
+    const far = await e.add('far', 'rect:2x200', 12, 0);
+    const near = await e.add('near', 'rect:2x200', 0, 0);
+    set(far, 'Solid', true);
+    set(near, 'Solid', true);
+    const p = await e.add('p', 'box:8', -6, 0);
+    set(p, 'VX', 14400);
+    set(p, 'VY', 180);
+    await e.step();
+    expect(get(p, 'Right')).toBe(-1);
+    expect(get(p, 'VX')).toBe(0);
+    expect(get(p, 'Y')).toBeCloseTo(3);
+    expect(get(p, 'VY')).toBe(180);
+    expect(e.raised.filter(([event]) => event === 'Collision')).toEqual([['Collision', [near, p]]]);
+  });
+
+  test('a fast sprite lands on a thin Solid floor, including when the endpoint is underneath', async () => {
+    const e = engine();
+    const floor = await e.add('floor', 'rect:100x2', 0, 0);
+    set(floor, 'Solid', true);
+    const p = await e.add('p', 'box:8', 0, -6);
+    set(p, 'VY', 720);
+    await e.step();
+    expect(get(p, 'Bottom')).toBe(-1);
+    expect(get(p, 'VY')).toBe(0);
+    expect(get(p, 'OnGround')).toBe(true);
+    expect(e.raised.filter(([event]) => event === 'Collision')).toEqual([['Collision', [floor, p]]]);
+  });
+
   test('a Solid wall stops a sprite at its side, stops its speed that way, and Collision is raised once', async () => {
     const e = engine();
     const wall = await e.add('wall', 'rect:20x100:gray', 200, 100);

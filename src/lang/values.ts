@@ -281,9 +281,10 @@ export class VBArray {
     return s && s.of === this.data[o] ? s.t : undefined;
   }
 
-  noteSub(idx: number[], t: string): void {
+  noteSub(idx: number[], t: string | undefined): void {
     const o = this.offset(idx);
-    (this.subs ??= new Map()).set(o, { t, of: this.data[o] });
+    if (t === undefined) this.subs?.delete(o);
+    else (this.subs ??= new Map()).set(o, { t, of: this.data[o] });
   }
 
   /** Stores `v` after coercing it to the element type. */

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, expect, test, vi } from 'vitest';
 import { presetSpec } from '../../src/audio/recipe';
+import { renderSound } from '../../src/audio/sound';
 import type { CustomEditorEnv } from '../../src/ide/imageListEditor';
 import { editSounds, itemsOf, listProblem, SLIDERS, sliderValue, soundsEditor, withSlider } from '../../src/ide/soundDesigner';
 import { getPropDef, newProject } from '../../src/model/controls';
@@ -43,6 +44,38 @@ test('sliders read and write a spec, pitch relative to the preset', () => {
   expect(sliderValue(pitch, up, 'coin')).toBe(2);
   expect(withSlider(length, s, 'coin', 0.5).length).toBe(0.5);
   for (const d of SLIDERS) expect(Number.isFinite(sliderValue(d, s, 'coin')), d.key).toBe(true);
+});
+
+test.each([',', ';'])('accepted %s shorthand plays the same Win tune and sliders preserve the preset', async separator => {
+  const recipe = `win${separator}length=1`;
+  const { e } = env([`fanfare|${recipe}`]);
+  const done = editSounds(e);
+  const shown = input('Preset').value;
+  typeIn(input('Length'), '1000');
+  const changed = input('Recipe').value;
+  button('Cancel')[0].click();
+  await done;
+  expect(shown).toBe('win');
+  expect(changed).toBe('win:length=3');
+  const actual = renderSound(recipe, 8000).samples!;
+  const expected = renderSound('win:length=1', 8000).samples!;
+  expect(actual.length).toBe(expected.length);
+  expect(actual.every((sample, index) => sample === expected[index])).toBe(true);
+});
+
+test.each(['win', 'lose'])('%s disables only controls the tune renderer cannot use', async preset => {
+  const { e } = env([`fanfare|${preset}`]);
+  const done = editSounds(e);
+  const unsupported = ['Slide', 'Attack', 'Release'].map(input);
+  const whileTune = unsupported.map(s => s.disabled);
+  const pitchDisabled = input('Pitch').disabled;
+  typeIn(input('Recipe'), 'coin');
+  const whileEffect = unsupported.map(s => s.disabled);
+  button('Cancel')[0].click();
+  await done;
+  expect(whileTune).toEqual([true, true, true]);
+  expect(pitchDisabled).toBe(false);
+  expect(whileEffect).toEqual([false, false, false]);
 });
 
 test('the Sounds row shows the count and opens the designer; other rows are left alone', () => {

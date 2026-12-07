@@ -92,7 +92,7 @@ export interface TryRun {
   found(): ErrorToFix | null; ended(): boolean; blocked(): string | null; dispose(): void;
 }
 /** `onPrint`: told each Debug.Print line (the game probe shows them to the AI). */
-export function openTry(project: Project, base: Backend, doc: Document, o: { onPrint?: (text: string) => void } = {}): TryRun {
+export function openTry(project: Project, base: Backend, doc: Document, o: { onPrint?: (text: string) => void; signal?: AbortSignal } = {}): TryRun {
   const p = structuredClone(project);
   const fs = new MemoryFs();
   fs.mkdirs(APP_DIR);
@@ -147,12 +147,15 @@ export function openTry(project: Project, base: Backend, doc: Document, o: { onP
     empty.subMain = false;
     session = open(empty);
   }
+  const stop = () => { if (!session.ended) session.end(); };
+  o.signal?.addEventListener('abort', stop, { once: true });
   return {
     session, box, messages: host.messages,
     form: p.forms.find(f => f.name.toLowerCase() === p.startupForm.toLowerCase()) ?? p.forms[0],
     found: () => found, ended: () => ended, blocked: () => sandbox.blocked(),
     dispose: () => {
-      try { if (session.state !== 'ended') session.end(); } catch { /* gone */ }
+      o.signal?.removeEventListener('abort', stop);
+      try { stop(); } catch { /* gone */ }
       try { (session.formHost as { dispose?: () => unknown }).dispose?.(); } catch { /* gone */ }
       box.remove();
     },

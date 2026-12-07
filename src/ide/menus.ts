@@ -4,6 +4,7 @@ import type { MenuDef, MenuItem } from '../ui98/menubar';
 import { appTarget } from '../build/appTarget';
 import { clipboardHasControls } from './clipboard';
 import type { IdeState } from './ideState';
+import { projectRemoveTarget } from './projectExplorer';
 
 export type IdeAction = (...args: any[]) => void;
 export interface IdeActions { [name: string]: IdeAction }
@@ -57,11 +58,7 @@ export function editEnabled(state: IdeState | undefined, cmd: EditCommand): bool
 /** `breakOnError`: the program is stopped on an unhandled error (enables AI > Ask AI About This Error). */
 export function buildMenus(ide: IdeActions, state?: IdeState, o: { breakOnError?: () => boolean } = {}): MenuDef[] {
   const projectName = () => state?.project.name ?? 'Project1';
-  const activeItemName = (): string => {
-    const id = state?.currentItemId();
-    const item = state && id ? [...state.project.forms, ...state.project.modules].find(x => x.id === id) : undefined;
-    return item?.name ?? 'Form1';
-  };
+  const removeLabel = () => `Remove ${(state && projectRemoveTarget(state)?.name) ?? 'Form1'}`;
   const mk = (label: string | (() => string), name: IdeActionName, shortcut?: string, pred?: () => boolean, extra: Partial<MenuItem> = {}): MenuItem => ({
     get label() { return typeof label === 'function' ? label() : label; },
     shortcut,
@@ -148,7 +145,7 @@ export function buildMenus(ide: IdeActions, state?: IdeState, o: { breakOnError?
       mk('Add Class Module', 'addClassModule', undefined, design),
       mk('Add File...', 'addFile', 'Ctrl+D', design),
       sep(),
-      mk(() => `Remove ${activeItemName()}`, 'removeItem', undefined, design),
+      mk(removeLabel, 'removeItem', undefined, design),
       sep(),
       mk('Components...', 'components', 'Ctrl+T', design),
       sep(),

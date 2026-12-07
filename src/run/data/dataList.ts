@@ -33,7 +33,7 @@ export class DataListControl implements RichControl {
   constructor(private h: ListHost) {}
 
   /** Fills the list from the RowSource's records (ReFill, and whenever they change). */
-  private refill(src: DataControl | null): void {
+  refill(src = this.h.rowSource()): void {
     if (this.h.inScope) this.h.inScope(() => this.fill(src)); else this.fill(src);
   }
 
@@ -115,7 +115,7 @@ export class DataListControl implements RichControl {
   }
 
   call(name: string): VBValue | undefined {
-    if (name === 'refill') { this.refill(this.h.rowSource()); return Empty; }
+    if (name === 'refill') { this.refill(); return Empty; }
     return undefined;
   }
 

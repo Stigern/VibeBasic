@@ -69,6 +69,37 @@ test('the wizard example "Space shooter with sound" ticks Sound effects and Pixe
   await r;
 });
 
+test('new wizard examples update suggestions after Cancel and preserve only deliberate choices', async () => {
+  vi.resetModules();
+  const { EXAMPLES, wizardDialog } = await import('../../src/ai/wizardDialog');
+  const choose = (label: string) => {
+    const select = [...document.querySelectorAll<HTMLSelectElement>('.dlg98 select')].find(s => [...s.options].some(o => o.text === label))!;
+    select.value = String(EXAMPLES.findIndex(e => e.label === label));
+    select.dispatchEvent(new Event('change'));
+  };
+  const features = () => ['Sound effects', 'Pixel-art sprites', '3D models'].map(label => checkbox(label).checked);
+  let r = wizardDialog(document);
+  choose('Tip calculator');
+  button('Cancel').click();
+  await r;
+
+  r = wizardDialog(document);
+  choose('3D coin hunt');
+  const afterNonGame = features();
+  checkbox('Sound effects').click();
+  button('Cancel').click();
+  await r;
+
+  r = wizardDialog(document);
+  choose('Space shooter with sound');
+  const afterManualSound = features();
+  button('Cancel').click();
+  await r;
+
+  expect(afterNonGame).toEqual([true, false, true]);
+  expect(afterManualSound).toEqual([false, true, false]);
+});
+
 test('Ask AI: "Pixel-art sprites" on a form, or in code when the form has a GameView', async () => {
   let p = showRequestDialog(document, options(false, false));
   const box = checkbox('Pixel-art sprites (GameView)');

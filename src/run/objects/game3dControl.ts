@@ -21,7 +21,7 @@ import { lookName, unknownSpriteText } from '../../sprite/library';
 import { pngDataUrl } from '../../sprite/png';
 import type { SpriteAnim } from '../../sprite/presets';
 import { isSpriteLook } from '../../sprite/recipe';
-import { cssColor, frameList, spriteOf, type GameHost } from './gameControl';
+import { collisionProjection, cssColor, frameList, spriteOf, type GameHost } from './gameControl';
 import { userAction, type RichControl } from './richControl';
 
 const lc = (s: string): string => s.toLowerCase();
@@ -93,12 +93,13 @@ function bounds(t: Thing): Bounds {
   const p = placed(t);
   let hx = t.dw / 2, hz = t.dd / 2;
   const hy = t.kind === SHAPE.plane ? 0.05 : t.dh / 2;
+  const ball = t.kind === SHAPE.sphere && Math.abs(t.w - t.h) < 1e-6 && Math.abs(t.w - t.d) < 1e-6;
+  if (ball) return { x: p.x, y: p.y, z: p.z, hx, hy: hx, hz: hx, ball };
   if (t.kind === SHAPE.billboard) hz = hx;
   else if (p.yaw % 180 !== 0) {
     const c = Math.abs(Math.cos(p.yaw * DEG)), s = Math.abs(Math.sin(p.yaw * DEG));
     [hx, hz] = [c * hx + s * hz, s * hx + c * hz];
   }
-  const ball = t.kind === SHAPE.sphere && Math.abs(t.w - t.h) < 1e-6 && Math.abs(t.w - t.d) < 1e-6;
   return { x: p.x, y: p.y, z: p.z, hx, hy, hz, ball };
 }
 
@@ -443,11 +444,11 @@ export class Game3DControl implements RichControl {
 
   /** Moves every object by dt seconds; returns those that reached their MoveTo target. */
   step(dt: number): Thing[] {
-    const arrived: Thing[] = [], done: Thing[] = [];
+    const candidates: Thing[] = [], done: Thing[] = [];
     for (const t of this.things) {
       if (t.target) {
         const dx = t.target.x - t.x, dy = t.target.y - t.y, dz = t.target.z - t.z, d = Math.hypot(dx, dy, dz), go = t.target.speed * dt;
-        if (d <= go || d === 0) { t.x = t.target.x; t.y = t.target.y; t.z = t.target.z; t.vx = 0; t.vy = 0; t.vz = 0; t.target = null; arrived.push(t); }
+        if (d <= go || d === 0) { t.x = t.target.x; t.y = t.target.y; t.z = t.target.z; t.vx = 0; t.vy = 0; t.vz = 0; candidates.push(t); }
         else {
           t.vx = dx / d * t.target.speed; t.vy = dy / d * t.target.speed; t.vz = dz / d * t.target.speed;
           t.x += t.vx * dt; t.y += t.vy * dt; t.z += t.vz * dt;
@@ -467,7 +468,11 @@ export class Game3DControl implements RichControl {
     }
     for (const t of done) this.removeThing(t);
     this.blocked = this.solids();
-    return arrived;
+    return candidates.filter(t => {
+      if (t.removed || t.x !== t.target!.x || t.y !== t.target!.y || t.z !== t.target!.z) return false;
+      t.target = null;
+      return true;
+    });
   }
 
   /** Pushes every moving object out of the Solid objects it went into, along the shortest way, and stops its speed that way. An
@@ -512,15 +517,22 @@ export class Game3DControl implements RichControl {
   private async collide(): Promise<void> {
     const live = this.things.filter(t => t.visible && !t.parent);
     const box = live.map(bounds);
-    const order = live.map((_, i) => i).sort((a, b) => (box[a].x - box[a].hx) - (box[b].x - box[b].hx));
+    const intervals = box.map(({ x, y, z, hx, hy, hz }, i) => ({
+      i, xMin: x - hx, xMax: x + hx, yMin: y - hy, yMax: y + hy, zMin: z - hz, zMax: z + hz,
+    }));
+    const x = collisionProjection(intervals, 'xMin', 'xMax');
+    const z = x.pairs ? collisionProjection(intervals, 'zMin', 'zMax') : x;
+    const horizontal = z.pairs < x.pairs ? z : x;
+    const y = horizontal.pairs ? collisionProjection(intervals, 'yMin', 'yMax') : horizontal;
+    const { list, start, end } = y.pairs < horizontal.pairs ? y : horizontal;
     const now = new Set<string>();
     const fresh: [number, number][] = [];
-    for (let i = 0; i < order.length; i++) {
-      const ai = order[i], a = box[ai];
-      for (let j = i + 1; j < order.length; j++) {
-        const bi = order[j], b = box[bi];
-        if (b.x - b.hx > a.x + a.hx) break;
-        if (!overlap(a, b)) continue;
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i], ai = a.i;
+      for (let j = i + 1; j < list.length; j++) {
+        const b = list[j], bi = b.i;
+        if (b[start] > a[end]) break;
+        if (!overlap(box[ai], box[bi])) continue;
         const [lo, hi] = ai < bi ? [ai, bi] : [bi, ai];
         const key = `${live[lo].id}:${live[hi].id}`;
         now.add(key);

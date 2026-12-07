@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, expect, test, vi } from 'vitest';
-import { editSprite, stringAt } from '../../src/ide/spriteDesigner';
+import { IdeState } from '../../src/ide/ideState';
+import { editProjectSprite, editSprite, stringAt } from '../../src/ide/spriteDesigner';
+import { setSpriteCmd } from '../../src/model/commands';
 import { readPixels } from '../../src/sprite/pixelEdit';
 
 const flush = () => new Promise(r => setTimeout(r, 0));
@@ -60,14 +62,28 @@ test('the preset controls write the look; OK returns it, Cancel returns null', a
 
 test('typing a look shows its problem and keeps OK from returning it', async () => {
   const done = editSprite(document, { backend: {} as never });
+  const dialog = document.querySelector('.dlg98');
   setValue(el('Look'), 'sprite:allien', 'input');
   expect(document.querySelector('.spd98-message')!.textContent).toBe('Unknown sprite preset "allien". Did you mean "alien"?');
   expect(button('Copy look')[0].disabled).toBe(true);
+  button('OK')[0].click();
+  expect(document.querySelector('.dlg98')).toBe(dialog);
+  el('Look').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  expect(document.querySelector('.dlg98')).toBe(dialog);
   expect(look()).toBe('sprite:allien');   // the text being typed is left alone
   setValue(el('Look'), 'sprite:bat:color=purple', 'input');
   expect(el<HTMLSelectElement>('Preset').value).toBe('bat');
   button('OK')[0].click();
   expect(await done).toBe('sprite:bat:color=purple');
+});
+
+test('Copy look doubles quotation marks in a valid pixel recipe for BASIC', async () => {
+  const clipboardSetText = vi.fn(async () => {});
+  const done = editSprite(document, { backend: { clipboardSetText } as never, look: 'pixels:": "=red' });
+  button('Copy look')[0].click();
+  button('Cancel')[0].click();
+  await done;
+  expect(clipboardSetText).toHaveBeenCalledWith('"pixels:"": ""=red"');
 });
 
 test('Convert to pixels, then draw with the pencil, mirror, fill and frames', async () => {
@@ -231,6 +247,28 @@ const projectOpts = (sprites: Record<string, string>) => {
   } };
 };
 const note = () => document.querySelector('.spd98-name-note')!.textContent;
+
+test('Explorer Sprite Designer keeps the draft open when OK would discard a pending rename', async () => {
+  const ide = new IdeState();
+  ide.stack.execute(setSpriteCmd('player', 'sprite:hero'));
+  ide.project.forms[0].code = 'Private Sub Form_Load()\n  Game1.AddSprite "p", "@player"\nEnd Sub';
+  const done = editProjectSprite(ide, {} as never, document, 'player');
+  const dialog = document.querySelector('.dlg98');
+  setValue(el('Look'), 'sprite:coin', 'input');
+  setValue(el('Sprite name'), 'hero', 'input');
+  button('OK')[0].click();
+
+  expect(document.querySelector('.dlg98')).toBe(dialog);
+  expect(note()).toContain('Save to project');
+  expect(look()).toBe('sprite:coin');
+  expect(ide.project.sprites).toEqual({ player: 'sprite:hero' });
+
+  setValue(el('Sprite name'), 'player', 'input');
+  button('OK')[0].click();
+  await done;
+  expect(ide.project.sprites).toEqual({ player: 'sprite:coin' });
+  expect(ide.project.forms[0].code).toContain('"@player"');
+});
 
 test('Save to project keeps the look under a name; OK then gives "@name"', async () => {
   const sprites: Record<string, string> = { coin: 'sprite:coin' };

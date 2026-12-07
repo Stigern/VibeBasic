@@ -12,7 +12,7 @@
 import type { VBTypeName } from '../ast';
 import { VBRuntimeError } from '../errors';
 import { dateFrom, type VBDate, type VBRecord, type VBValue } from '../values';
-import { ByteReader, NeedMore, decodeRecord, encodeRecord, type TypeSource } from './binary';
+import { ByteReader, NeedMore, decodeRecord, encodeRecord, type DecodedRecord, type TypeSource } from './binary';
 import { fsError, type FileAccess, type FileMode, type FileStat, type FileSystemApi, type FsListing } from './fsApi';
 import { TextReader, decode1252, decodeText, encode1252, type InputField } from './textFormat';
 import { winDrive, winIsRoot, winJoin, winName, winNormalize, winParent, winResolve } from './winPath';
@@ -411,7 +411,7 @@ export class FileIO {
   }
 
   /** Get: the value read for a target declared as `t` whose value is `cur` (arrays and records are filled in place). */
-  async get(num: number, rec: number | undefined, cur: VBValue, t: VBTypeName, fixedLength: number | undefined): Promise<VBValue> {
+  async get(num: number, rec: number | undefined, cur: VBValue, t: VBTypeName, fixedLength: number | undefined): Promise<DecodedRecord> {
     const { f, at } = this.recordFile(num, rec);
     if (f.mode === 'random') {
       const data = await this.readBytes(f.id, at, f.recLen);
@@ -437,9 +437,9 @@ export class FileIO {
     }
   }
 
-  async put(num: number, rec: number | undefined, v: VBValue, t: VBTypeName, fixedLength: number | undefined): Promise<void> {
+  async put(num: number, rec: number | undefined, v: VBValue, t: VBTypeName, fixedLength: number | undefined, subtype?: string): Promise<void> {
     const { f, at } = this.recordFile(num, rec);
-    let bytes = encodeRecord(v, t, fixedLength, f.mode === 'random', this.types);
+    let bytes = encodeRecord(v, t, fixedLength, f.mode === 'random', this.types, subtype);
     if (f.mode === 'random') {
       if (bytes.length > f.recLen) throw new VBRuntimeError(59);
       // the rest of the record is zeros, so LOF / Len(record) counts the records

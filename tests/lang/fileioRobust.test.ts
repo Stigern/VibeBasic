@@ -5,6 +5,8 @@ import { FileIO, MAX_READ_BYTES, READ_CHUNK } from '../../src/lang/fileio/fileIO
 import type { TypeSource } from '../../src/lang/fileio/binary';
 import type { FileAccess, FileMode } from '../../src/lang/fileio/fsApi';
 import { MemoryFs } from '../../src/lang/fileio/memoryFs';
+import { Program } from '../../src/lang/interp/program';
+import { TestHost, TEST_OPTIONS } from './testHost';
 
 const types = {} as TypeSource;
 const err = (n: number) => expect.objectContaining({ number: n });
@@ -21,6 +23,146 @@ class LoggingFs extends MemoryFs {
 }
 
 describe('FileIO robustness', () => {
+  test('Binary Get evaluates an array subscript once and writes to that element', async () => {
+    const host = new TestHost();
+    host.fs.writeFile('/record.bin', Uint8Array.of(42, 0, 0, 0));
+    const source = `Option Explicit
+Private calls As Long
+Private Function Slot() As Long
+  Slot = calls
+  calls = calls + 1
+End Function
+Sub Main()
+  Dim target(1) As Long
+  Open "record.bin" For Binary As #1
+  Get #1, 1, target(Slot())
+  Close #1
+  Debug.Print calls; target(0); target(1)
+End Sub`;
+    const prog = new Program([{ name: 'Module1', kind: 'module', source }], host, TEST_OPTIONS);
+    await prog.runEvent('Module1', 'Main');
+    expect(host.lines()).toEqual([' 1  42  0 ']);
+  });
+
+  test('Binary Get keeps the fixed length of an indexed record field', async () => {
+    const host = new TestHost();
+    host.fs.writeFile('/record.bin', 'AB');
+    const source = `Option Explicit
+Private Type Row
+  Key As String * 2
+End Type
+Private calls As Long
+Private Function Slot() As Long
+  Slot = calls
+  calls = calls + 1
+End Function
+Sub Main()
+  Dim target(2) As Row
+  Open "record.bin" For Binary As #1
+  Get #1, 1, target(Slot()).Key
+  Close #1
+  Debug.Print calls; "[" & target(0).Key & "][" & target(1).Key & "][" & target(2).Key & "]"
+End Sub`;
+    const prog = new Program([{ name: 'Module1', kind: 'module', source }], host, TEST_OPTIONS);
+    await prog.runEvent('Module1', 'Main');
+    expect(host.lines()).toEqual([' 1 [AB][  ][  ]']);
+  });
+
+  test('Binary Get captures the subscripts of record-field arrays, including through With', async () => {
+    const host = new TestHost();
+    host.fs.writeFile('/record.bin', Uint8Array.of(2, 0, 42, 0, 2, 0, 99, 0));
+    const source = `Option Explicit
+Private Type Bucket
+  Items(1) As Variant
+End Type
+Private calls As Long
+Private Function Slot() As Long
+  Slot = calls
+  calls = calls + 1
+End Function
+Sub Main()
+  Dim target As Bucket
+  Open "record.bin" For Binary As #1
+  Get #1, 1, target.Items(Slot())
+  With target
+    Get #1, 5, .Items(Slot())
+  End With
+  Close #1
+  Debug.Print calls; target.Items(0); target.Items(1)
+End Sub`;
+    const prog = new Program([{ name: 'Module1', kind: 'module', source }], host, TEST_OPTIONS);
+    await prog.runEvent('Module1', 'Main');
+    expect(host.lines()).toEqual([' 2  42  99 ']);
+  });
+
+  test('Binary Get captures the subscript of a module-qualified array', async () => {
+    const host = new TestHost();
+    host.fs.writeFile('/record.bin', Uint8Array.of(2, 0, 42, 0));
+    const source = `Option Explicit
+Private calls As Long
+Private Function Slot() As Long
+  Slot = calls
+  calls = calls + 1
+End Function
+Sub Main()
+  Open "record.bin" For Binary As #1
+  Get #1, 1, Module2.Items(Slot())
+  Close #1
+  Debug.Print calls; Module2.Items(0); Module2.Items(1)
+End Sub`;
+    const prog = new Program([
+      { name: 'Module1', kind: 'module', source },
+      { name: 'Module2', kind: 'module', source: 'Public Items(1) As Integer' },
+    ], host, TEST_OPTIONS);
+    await prog.runEvent('Module1', 'Main');
+    expect(host.lines()).toEqual([' 1  42  0 ']);
+  });
+
+  test('Binary Get captures the subscript of an array stored in a Variant array', async () => {
+    const host = new TestHost();
+    host.fs.writeFile('/record.bin', Uint8Array.of(2, 0, 42, 0));
+    const source = `Option Explicit
+Private calls As Long
+Private Function Slot() As Long
+  Slot = calls
+  calls = calls + 1
+End Function
+Sub Main()
+  Dim target As Variant
+  target = Array(Array(0, 0))
+  Open "record.bin" For Binary As #1
+  Get #1, 1, target(0)(Slot())
+  Close #1
+  Debug.Print calls; target(0)(0); target(0)(1)
+End Sub`;
+    const prog = new Program([{ name: 'Module1', kind: 'module', source }], host, TEST_OPTIONS);
+    await prog.runEvent('Module1', 'Main');
+    expect(host.lines()).toEqual([' 1  42  0 ']);
+  });
+
+  test('Binary Get can read a record field written through With', async () => {
+    const host = new TestHost();
+    const source = `Option Explicit
+Private Type Row
+  Value As Long
+End Type
+Sub Main()
+  Dim target As Row
+  Open "record.bin" For Binary As #1
+  With target
+    .Value = 70000
+    Put #1, 1, .Value
+    .Value = 0
+    Get #1, 1, .Value
+    Debug.Print .Value; Seek(1)
+  End With
+  Close #1
+End Sub`;
+    const prog = new Program([{ name: 'Module1', kind: 'module', source }], host, TEST_OPTIONS);
+    await prog.runEvent('Module1', 'Main');
+    expect(host.lines()).toEqual([' 70000  7 ']);
+  });
+
   test('sequential input preserves UTF-8 and the full Windows-1252 mapping', async () => {
     const fs = new LoggingFs();
     const header = [0x41, 0x0d, 0x0a];

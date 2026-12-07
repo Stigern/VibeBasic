@@ -9,6 +9,8 @@ export interface DialogButton {
   /** Pressed by Escape and by the title bar close box. Without any, Escape does nothing and the close box is disabled. */
   cancel?: boolean;
   disabled?: boolean;
+  /** Checked before a button closes the dialog. Returning false leaves the contents open. */
+  canClose?: () => boolean;
   /** Runs when the button is pressed, and the dialog stays open (it gets the button, to disable or relabel it). */
   action?: (button: HTMLButtonElement) => void;
 }
@@ -31,6 +33,19 @@ export interface DialogOptions {
 const places = new Map<string, { left: number; top: number; width: number; height: number }>();
 
 const FOCUSABLE = 'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+function isVisible(el: HTMLElement): boolean {
+  if (el.closest('[hidden], [inert]')) return false;
+  if (typeof el.checkVisibility === 'function') return el.checkVisibility({ visibilityProperty: true });
+  const view = el.ownerDocument.defaultView;
+  if (!view) return true;
+  const ownStyle = view.getComputedStyle(el);
+  if (ownStyle.visibility === 'hidden' || ownStyle.visibility === 'collapse') return false;
+  for (let ancestor: HTMLElement | null = el; ancestor; ancestor = ancestor.parentElement) {
+    if (view.getComputedStyle(ancestor).display === 'none') return false;
+  }
+  return true;
+}
 
 /**
  * Generic modal Win98 dialog. Resolves with the `value` of the pressed button.
@@ -65,7 +80,7 @@ export function showDialog98(doc: Document, o: DialogOptions): Promise<string> {
         type: 'button',
         class: b.default ? 'default' : '',
         disabled: !!b.disabled,
-        onclick: () => { if (b.action) b.action(el); else finish(b.value); },
+        onclick: () => { if (b.action) b.action(el); else if (b.canClose?.() !== false) finish(b.value); },
       }, b.label);
       buttonEls.set(b, el);
     }
@@ -79,6 +94,7 @@ export function showDialog98(doc: Document, o: DialogOptions): Promise<string> {
     const win = h('div', { class: o.resizable ? 'window dlg98 dlg98-resizable' : 'window dlg98', role: 'dialog', 'aria-modal': 'true' },
       title.bar, ...(o.header ? [o.header] : []), body);
     const overlay = h('div', { class: 'dlg98-overlay' }, win);
+    const focusable = () => [...win.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(isVisible);
     overlay.addEventListener('dlg98-abort', abort);
     // Swallow pointer events outside the dialog so the document below cannot be used.
     overlay.addEventListener('mousedown', e => { if (e.target === overlay) e.preventDefault(); });
@@ -150,7 +166,7 @@ export function showDialog98(doc: Document, o: DialogOptions): Promise<string> {
         if (cancelBtn) buttonEls.get(cancelBtn)!.click();
       } else if (e.key === 'Tab') {
         e.preventDefault();
-        const els = [...win.querySelectorAll<HTMLElement>(FOCUSABLE)];
+        const els = focusable();
         if (els.length === 0) return;
         const i = els.indexOf(doc.activeElement as HTMLElement);
         const next = e.shiftKey ? (i <= 0 ? els.length - 1 : i - 1) : (i + 1) % els.length;
@@ -178,7 +194,7 @@ export function showDialog98(doc: Document, o: DialogOptions): Promise<string> {
     function onFocusIn(e: FocusEvent) {
       if (!isTopmost()) return;
       const t = e.target as Node | null;
-      if (t && !overlay.contains(t)) (win.querySelector<HTMLElement>(FOCUSABLE))?.focus();
+      if (t && !overlay.contains(t)) focusable()[0]?.focus();
     }
 
     overlay.addEventListener('keydown', onOverlayKey);
@@ -195,12 +211,12 @@ export function showDialog98(doc: Document, o: DialogOptions): Promise<string> {
     doc.addEventListener('keydown', onKey, true);
     doc.addEventListener('focusin', onFocusIn, true);
 
-    const auto = o.content.matches('[data-autofocus]') ? o.content : o.content.querySelector<HTMLElement>('[data-autofocus]');
+    const auto = [o.content, ...o.content.querySelectorAll<HTMLElement>('[data-autofocus]')].find(el => el.hasAttribute('data-autofocus') && isVisible(el));
     if (auto) {
       auto.focus();
       if (auto instanceof HTMLInputElement) auto.select();
     } else if (defBtn) buttonEls.get(defBtn)!.focus();
-    else win.querySelector<HTMLElement>(FOCUSABLE)?.focus();
+    else focusable()[0]?.focus();
   });
 }
 

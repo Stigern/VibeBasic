@@ -571,7 +571,12 @@ export function mountFormWindow(root: HTMLElement, s: FormSnapshot, post: (m: Fr
   }
   /** The control shown and enabled, and so are the containers around it. */
   function reachable(id: string): boolean {
-    for (let d = defs.get(id), n = 0; d && n < 50; d = d.parentId !== null ? defs.get(d.parentId) : undefined, n++) if (!usable(d.id)) return false;
+    for (let d = defs.get(id), n = 0; d && n < 50; n++) {
+      if (!usable(d.id)) return false;
+      const parent = d.parentId === null ? undefined : defs.get(d.parentId);
+      if (parent?.type === 'SSTab' && (d.tab ?? 0) !== Number(propsOf(parent.id).Tab ?? 0)) return false;
+      d = parent;
+    }
     return true;
   }
   /** Alt+letter: the letter of a Caption's & (the letter the key types; its code's when Option typed another character). The control is pressed
@@ -619,7 +624,9 @@ export function mountFormWindow(root: HTMLElement, s: FormSnapshot, post: (m: Fr
   }
   function clickButton(prop: 'Default' | 'Cancel'): void {
     for (const d of defs.values()) {
-      if (d.type === 'CommandButton' && state.get(d.id)![prop] === true && usable(d.id)) { viewOf(d.id)?.inputEl?.click(); return; }
+      if (d.type !== 'CommandButton' || propsOf(d.id)[prop] !== true || !reachable(d.id)) continue;
+      const button = viewOf(d.id)?.inputEl;
+      if (button) { button.click(); return; }
     }
   }
   const chainOf = (id: string): string[] => (id !== 'form' && formState.KeyPreview === true ? ['form', id] : [id]);

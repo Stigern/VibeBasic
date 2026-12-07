@@ -2,8 +2,9 @@
 // Byte 1, Boolean and Integer 2, Long and Single 4, Double, Date and Currency 8 bytes; a fixed-length string its length;
 // a variable-length string its characters (Binary, top level) or a 2-byte length and its characters (Random, and inside a
 // user type); a Variant a 2-byte VarType and its data; a user type its fields in order; a fixed array its elements
-// (first index fastest), a dynamic array first a descriptor (2-byte dimension count, then a 4-byte count and a 4-byte
-// lower bound per dimension). Strings are Windows-1252 bytes.
+// (first index fastest). A dynamic array in Random mode or inside a user type has a descriptor (2-byte dimension count,
+// then a 4-byte count and a 4-byte lower bound per dimension). A top-level Binary array has only its elements, so Get uses
+// the destination's existing bounds. Strings are Windows-1252 bytes.
 
 import type { VBTypeName } from '../ast';
 import { VBRuntimeError } from '../errors';
@@ -21,7 +22,6 @@ export interface TypeSource {
   defaultFor(t: VBTypeName, fixedLength?: number): VBValue;
 }
 
-/** Where a value is: at the top level of a Get/Put (`nested` false) or inside a user type or array. */
 interface Ctx { random: boolean; types: TypeSource }
 
 export class ByteWriter {
@@ -112,6 +112,8 @@ function eachIndex(bounds: [number, number][], fn: (idx: number[]) => void): voi
 
 /** VarType numbers of a Variant's tag. */
 const VT = { empty: 0, null: 1, integer: 2, long: 3, single: 4, double: 5, currency: 6, date: 7, string: 8, boolean: 11, decimal: 14, byte: 17 };
+export type NumericVariantSubtype = 'Byte' | 'Integer' | 'Long' | 'Single' | 'Double' | 'Currency';
+export interface DecodedRecord { value: VBValue; subtype?: NumericVariantSubtype }
 
 function putString(w: ByteWriter, s: string, withLength: boolean): void {
   if (withLength) {
@@ -121,7 +123,7 @@ function putString(w: ByteWriter, s: string, withLength: boolean): void {
   w.bytes(encode1252(s));
 }
 
-function putVariant(w: ByteWriter, v: VBValue): void {
+function putVariant(w: ByteWriter, v: VBValue, subtype?: string): void {
   if (v instanceof EmptyT) { w.i16(VT.empty); return; }
   if (v instanceof NullT) { w.i16(VT.null); return; }
   if (typeof v === 'string') { w.i16(VT.string); putString(w, v, true); return; }
@@ -134,29 +136,34 @@ function putVariant(w: ByteWriter, v: VBValue): void {
     return;
   }
   if (typeof v === 'number') {
-    const t = vbTypeName(v);
-    if (t === 'Integer') { w.i16(VT.integer); w.i16(v); } else if (t === 'Long') { w.i16(VT.long); w.i32(v); } else { w.i16(VT.double); w.f64(v); }
-    return;
+    switch (subtype ?? vbTypeName(v)) {
+      case 'Byte': w.i16(VT.byte); w.u8(v); return;
+      case 'Integer': w.i16(VT.integer); w.i16(v); return;
+      case 'Long': w.i16(VT.long); w.i32(v); return;
+      case 'Single': w.i16(VT.single); w.f32(v); return;
+      case 'Currency': w.i16(VT.currency); w.i64(BigInt(Math.round(v * 10000))); return;
+      default: w.i16(VT.double); w.f64(v); return;
+    }
   }
   throw new VBRuntimeError(13);
 }
 
-function putArray(w: ByteWriter, a: VBArray, elem: VBTypeName, fixedLength: number | undefined, c: Ctx): void {
-  if (!a.fixed) {
+function putArray(w: ByteWriter, a: VBArray, elem: VBTypeName, fixedLength: number | undefined, c: Ctx, nested: boolean): void {
+  if (!a.fixed && (c.random || nested)) {
     w.i16(a.bounds.length);
     for (const [lo, hi] of a.bounds) { w.i32(hi - lo + 1); w.i32(lo); }
   }
-  eachIndex(a.bounds, idx => putValue(w, a.get(idx), elem, fixedLength, c, true));
+  eachIndex(a.bounds, idx => putValue(w, a.get(idx), elem, fixedLength, c, true, a.subAt(idx)));
 }
 
-function putValue(w: ByteWriter, v: VBValue, t: VBTypeName, fixedLength: number | undefined, c: Ctx, nested: boolean): void {
-  if (v instanceof VBArray) { putArray(w, v, v.elemType, fixedLength, c); return; }
+function putValue(w: ByteWriter, v: VBValue, t: VBTypeName, fixedLength: number | undefined, c: Ctx, nested: boolean, subtype?: string): void {
+  if (v instanceof VBArray) { putArray(w, v, v.elemType, fixedLength, c, nested); return; }
   if (typeof t === 'object') {
     if (!('userType' in t) || !(v instanceof VBRecord)) throw new VBRuntimeError(13);
     const info = c.types.typeInfo(t.userType);
     for (const [key, fi] of info.fields) {
       const fv = v.fields.get(key) ?? Empty;
-      if (fv instanceof VBArray) putArray(w, fv, fi.type, fi.fixedLength, c);
+      if (fv instanceof VBArray) putArray(w, fv, fi.type, fi.fixedLength, c, true);
       else putValue(w, fv, fi.type, fi.fixedLength, c, true);
     }
     return;
@@ -174,15 +181,15 @@ function putValue(w: ByteWriter, v: VBValue, t: VBTypeName, fixedLength: number 
       if (fixedLength !== undefined) w.bytes(encode1252(fitFixed(toStr(v), fixedLength)));
       else putString(w, toStr(v), c.random || nested);
       return;
-    case 'Variant': putVariant(w, v); return;
+    case 'Variant': putVariant(w, v, subtype); return;
     default: throw new VBRuntimeError(13);
   }
 }
 
 /** The bytes Put writes for `v`, declared as `t` (`String * fixedLength`). */
-export function encodeRecord(v: VBValue, t: VBTypeName, fixedLength: number | undefined, random: boolean, types: TypeSource): Uint8Array {
+export function encodeRecord(v: VBValue, t: VBTypeName, fixedLength: number | undefined, random: boolean, types: TypeSource, subtype?: string): Uint8Array {
   const w = new ByteWriter();
-  putValue(w, v, t, fixedLength, { random, types }, false);
+  putValue(w, v, t, fixedLength, { random, types }, false, subtype);
   return w.result();
 }
 
@@ -192,34 +199,34 @@ function getString(r: ByteReader, n: number): string {
   return decode1252(r.bytes(n));
 }
 
-function getVariant(r: ByteReader): VBValue {
+function getVariant(r: ByteReader): DecodedRecord {
   const tag = r.i16();
   switch (tag) {
-    case VT.empty: return Empty;
-    case VT.null: return Null;
-    case VT.integer: return r.i16();
-    case VT.long: return r.i32();
-    case VT.single: return r.f32();
-    case VT.double: return r.f64();
-    case VT.currency: return Number(r.i64()) / 10000;
-    case VT.date: return { kind: 'date', serial: r.f64() };
-    case VT.string: return getString(r, r.i16() & 0xffff);
-    case VT.boolean: return r.i16() !== 0;
+    case VT.empty: return { value: Empty };
+    case VT.null: return { value: Null };
+    case VT.integer: return { value: r.i16(), subtype: 'Integer' };
+    case VT.long: return { value: r.i32(), subtype: 'Long' };
+    case VT.single: return { value: r.f32(), subtype: 'Single' };
+    case VT.double: return { value: r.f64(), subtype: 'Double' };
+    case VT.currency: return { value: Number(r.i64()) / 10000, subtype: 'Currency' };
+    case VT.date: return { value: { kind: 'date', serial: r.f64() } };
+    case VT.string: return { value: getString(r, r.i16() & 0xffff) };
+    case VT.boolean: return { value: r.i16() !== 0 };
     case VT.decimal: {
       const s = r.u8();
       const neg = (r.u8() & 0x80) !== 0;
       const m = (BigInt(r.i32() >>> 0) << 64n) | BigInt.asUintN(64, r.i64());
-      return make(neg ? -m : m, s);
+      return { value: make(neg ? -m : m, s) };
     }
-    case VT.byte: return r.u8();
+    case VT.byte: return { value: r.u8(), subtype: 'Byte' };
   }
-  if (r.short) return Empty;
+  if (r.short) return { value: Empty };
   throw new VBRuntimeError(458, 'Variable uses an Automation type not supported in Visual Basic');
 }
 
-/** Reads into an array in place; a dynamic array is ReDim'd from its descriptor. */
-function getArray(r: ByteReader, a: VBArray, elem: VBTypeName, fixedLength: number | undefined, c: Ctx): void {
-  if (!a.fixed) {
+/** Reads into an array in place, using its current bounds unless the file layout includes a descriptor. */
+function getArray(r: ByteReader, a: VBArray, elem: VBTypeName, fixedLength: number | undefined, c: Ctx, nested: boolean): void {
+  if (!a.fixed && (c.random || nested)) {
     const dims = r.i16();
     if (dims > 0 && !r.short) {
       const bounds: [number, number][] = [];
@@ -227,18 +234,25 @@ function getArray(r: ByteReader, a: VBArray, elem: VBTypeName, fixedLength: numb
       if (!r.short) a.redim(bounds, false);
     }
   }
-  eachIndex(a.bounds, idx => a.set(idx, getValue(r, a.get(idx), elem, fixedLength, c, true)));
+  eachIndex(a.bounds, idx => {
+    const cur = a.get(idx);
+    if (elem === 'Variant' && !(cur instanceof VBArray)) {
+      const { value, subtype } = getVariant(r);
+      a.set(idx, value);
+      a.noteSub(idx, subtype);
+    } else a.set(idx, getValue(r, cur, elem, fixedLength, c, true));
+  });
 }
 
 function getValue(r: ByteReader, cur: VBValue, t: VBTypeName, fixedLength: number | undefined, c: Ctx, nested: boolean): VBValue {
-  if (cur instanceof VBArray) { getArray(r, cur, cur.elemType, fixedLength, c); return cur; }
+  if (cur instanceof VBArray) { getArray(r, cur, cur.elemType, fixedLength, c, nested); return cur; }
   if (typeof t === 'object') {
     if (!('userType' in t)) throw new VBRuntimeError(13);
     const rec = cur instanceof VBRecord ? cur : c.types.newRecord(t.userType);
     const info = c.types.typeInfo(t.userType);
     for (const [key, fi] of info.fields) {
       const fv = rec.fields.get(key) ?? c.types.defaultFor(fi.type, fi.fixedLength);
-      if (fv instanceof VBArray) getArray(r, fv, fi.type, fi.fixedLength, c);
+      if (fv instanceof VBArray) getArray(r, fv, fi.type, fi.fixedLength, c, true);
       else rec.put(key, getValue(r, fv, fi.type, fi.fixedLength, c, true));
     }
     return rec;
@@ -256,12 +270,13 @@ function getValue(r: ByteReader, cur: VBValue, t: VBTypeName, fixedLength: numbe
       if (fixedLength !== undefined) return getString(r, fixedLength);
       // Binary, top level: as many bytes as the variable's current length
       return getString(r, c.random || nested ? r.i16() & 0xffff : toStr(cur).length);
-    case 'Variant': return getVariant(r);
+    case 'Variant': return getVariant(r).value;
     default: throw new VBRuntimeError(13);
   }
 }
 
 /** Decodes what Get reads into a target declared as `t` whose current value is `cur` (arrays and records are filled in place). */
-export function decodeRecord(r: ByteReader, cur: VBValue, t: VBTypeName, fixedLength: number | undefined, random: boolean, types: TypeSource): VBValue {
-  return getValue(r, cur, t, fixedLength, { random, types }, false);
+export function decodeRecord(r: ByteReader, cur: VBValue, t: VBTypeName, fixedLength: number | undefined, random: boolean, types: TypeSource): DecodedRecord {
+  if (t === 'Variant' && !(cur instanceof VBArray)) return getVariant(r);
+  return { value: getValue(r, cur, t, fixedLength, { random, types }, false) };
 }

@@ -20,11 +20,12 @@ import type { Backend } from '../backend/backend';
 import type { IdeState } from '../ide/ideState';
 import { sessionLog } from '../ide/sessionLog';
 import { check } from '../ide/projectDialogs';
+import { newId } from '../model/controls';
 import { serializeProject } from '../model/serialize';
 import type { FormDef, Project } from '../model/types';
 import { messageBox98, showDialog98 } from '../ui98/dialogs';
 import { h } from '../ui98/dom';
-import { exclusive, formPictures, holdDialog, picturesOn, runFormConversation, runJsonConversation, settingsOrSetup, type FormProposal } from './askDialog';
+import { exclusive, formPictures, holdDialog, onAiAbort, picturesOn, runFormConversation, runJsonConversation, settingsOrSetup, type FormProposal } from './askDialog';
 import { stripThinking } from './clean';
 import { buildFormRequest } from './context';
 import { liveContextTokens } from './detect';
@@ -216,8 +217,8 @@ export interface ImproveSteps {
   propose(prompt: string, round: number, attempt: number): Promise<Candidate | null | 'cancel'>;
   /** Tries an attempt on a copy of the project with `tests`. */
   evaluate(c: Candidate, tests: readonly PlanTest[], attempt: number): Promise<Evaluation | 'cancel'>;
-  /** The best of attempts that all passed: its index. */
-  judge(cands: readonly Candidate[], item: PlanItem | undefined): Promise<number>;
+  /** The index of the best passing attempt, or 'cancel' when the user stops judging. */
+  judge(cands: readonly Candidate[], item: PlanItem | undefined): Promise<number | 'cancel'>;
   /** Applies an attempt to the project (one undo step). */
   apply(c: Candidate, round: number): void;
   /** Tries the program for real and fixes run-time errors and failed tests (runAndFix); `dropped` is told tests it left out. */
@@ -243,7 +244,7 @@ export function rank(cands: readonly Candidate[], evals: readonly Evaluation[]):
  * when it began.
  */
 export async function improveLoop(ide: IdeState, c: ImproveChoices, steps: ImproveSteps,
-  o: { log?: (text: string) => void; progress?: (round: number) => void; suite?: readonly PlanTest[] } = {}): Promise<ImproveResult> {
+  o: { log?: (text: string) => void; progress?: (round: number) => void; suite?: readonly PlanTest[]; deadlineReached?: () => boolean } = {}): Promise<ImproveResult> {
   const notes: RoundNote[] = [];
   let suite: PlanTest[] = (o.suite ?? []).slice(-MAX_SUITE);
   let plan: PlanItem[] = [];
@@ -251,14 +252,24 @@ export async function improveLoop(ide: IdeState, c: ImproveChoices, steps: Impro
   const project = ide.project;
   const log = (t: string) => o.log?.(t);
   const deadline = c.minutes > 0 ? steps.now() + c.minutes * 60_000 : Infinity;
+  const deadlineReached = o.deadlineReached ?? (() => steps.now() >= deadline);
   const end = (ended: ImproveResult['ended']): ImproveResult => ({ notes, ended, kept: notes.filter(n => n.outcome === 'kept').length, suite: suite.length });
+  const stopReason = () => {
+    if (ide.project !== project) return 'cancel';
+    if (deadlineReached()) {
+      log(`The time limit of ${c.minutes} minutes is reached.`);
+      return 'time';
+    }
+    return null;
+  };
   const undoTo = (depth: number) => { while (ide.stack.depth > depth && ide.stack.undo()) { /* back to the start of the round */ } };
   const forks = Math.max(1, Math.min(MAX_FORKS, Math.round(c.forks) || 1));
   const { reviewEvery } = sizeInfo(c);
   const untilDone = c.plan && !!c.untilPlanDone;
   await steps.snapshot(0, notes);
   for (let round = 1; round <= c.rounds; round++) {
-    if (steps.now() >= deadline) { log(`The time limit of ${c.minutes} minutes is reached.`); return end('time'); }
+    const beforeRound = stopReason();
+    if (beforeRound) return end(beforeRound);
     // until the plan is done: a plan that has run out (or a review that left nothing) ends the run
     if (untilDone && planned && !plan.length) { log(hadPlan ? 'The plan is done.' : 'No plan came, so there is no plan to carry out.'); return end('done'); }
     o.progress?.(round);
@@ -266,7 +277,8 @@ export async function improveLoop(ide: IdeState, c: ImproveChoices, steps: Impro
       const review = planned;
       log(review ? 'Reviewing the program and planning the next steps...' : 'Planning the steps toward the goal...');
       const p = await steps.plan(planPrompt(c.goal, notes, plan, review), review);
-      if (p === 'cancel' || ide.project !== project) return end('cancel');
+      const stop = stopReason();
+      if (p === 'cancel' || stop) return end(stop ?? 'cancel');
       if (p?.length) {
         plan = [...p];
         hadPlan = true;
@@ -286,7 +298,8 @@ export async function improveLoop(ide: IdeState, c: ImproveChoices, steps: Impro
     for (let a = 1; a <= forks; a++) {
       if (a > 1) log(`Round ${round}: attempt ${a} of ${forks}...`);
       const x = await steps.propose(a > 1 ? prompt + forkNote(a, forks, cands.map(k => k.what)) : prompt, round, a);
-      if (x === 'cancel' || ide.project !== project) return end('cancel');
+      const stop = stopReason();
+      if (x === 'cancel' || stop) return end(stop ?? 'cancel');
       if (x) cands.push(x);
     }
     if (!cands.length) {
@@ -300,7 +313,8 @@ export async function improveLoop(ide: IdeState, c: ImproveChoices, steps: Impro
       const evals: Evaluation[] = [];
       for (const [i, k] of cands.entries()) {
         const e = await steps.evaluate(k, tests, i + 1);
-        if (e === 'cancel' || ide.project !== project) return end('cancel');
+        const stop = stopReason();
+        if (e === 'cancel' || stop) return end(stop ?? 'cancel');
         evals.push(e);
         log(`Attempt ${i + 1} (${short(k.what, 80)}): ${e.ok ? `passes${tests.length ? `, ${e.passed} of ${tests.length} tests` : ''}` : `fails: ${e.why ?? 'it does not work'}`}.`);
       }
@@ -309,6 +323,8 @@ export async function improveLoop(ide: IdeState, c: ImproveChoices, steps: Impro
       let chosen = order[0];
       if (top.length > 1) {
         const j = await steps.judge(top.map(i => cands[i]), item);
+        const stop = stopReason();
+        if (j === 'cancel' || stop) return end(stop ?? 'cancel');
         chosen = top[Math.max(0, Math.min(top.length - 1, j))];
         log(`The AI judge picked attempt ${chosen + 1} of the ${top.length} that pass.`);
       }
@@ -338,13 +354,16 @@ export async function improveLoop(ide: IdeState, c: ImproveChoices, steps: Impro
     const dropped: PlanTest[] = [];
     const r = await steps.check(tests, item?.title ?? c.goal, t => dropped.push(t));
     if (ide.project !== project) return end('cancel');
-    if (r.outcome === 'cancel') { undo('the run was stopped while it was tried'); return end('cancel'); }
+    const afterTrial = stopReason();
+    if (r.outcome === 'cancel' || afterTrial) { undo('the run was stopped while it was tried'); return end(afterTrial ?? 'cancel'); }
     if (r.outcome === 'still failing' || r.outcome === 'gave up') {
       if (undo((r.detail ?? 'it stopped with an error').split('\n')[0])) return end('stuck');
       continue;
     }
     const g = await steps.game();
-    if (g === 'cancel') { undo('the run was stopped while the game was played'); return end('cancel'); }
+    if (ide.project !== project) return end('cancel');
+    const afterGame = stopReason();
+    if (g === 'cancel' || afterGame) { undo('the run was stopped while the game was played'); return end(afterGame ?? 'cancel'); }
     if (g) { if (undo(g)) return end('stuck'); continue; }
     // the suite: tests found wrong go, this round's test joins
     const gone = new Set(dropped.map(t => t.name));
@@ -354,7 +373,7 @@ export async function improveLoop(ide: IdeState, c: ImproveChoices, steps: Impro
     await keep(r.outcome === 'blocked' ? [`not tried all the way: it uses ${r.detail}`]
       : [r.fixed ? `after ${r.fixed === 1 ? 'one fix' : `${r.fixed} fixes`}` : '', t?.total ? `${t.passed} of ${t.total} test${t.total === 1 ? '' : 's'} pass${t.passed === 1 && t.total === 1 ? 'es' : ''}` : '']);
   }
-  return end('done');
+  return end(stopReason() ?? 'done');
 }
 
 /** What the run did, for the message box at the end and the session log. */
@@ -498,9 +517,10 @@ export const roundsText = (c: Pick<ImproveChoices, 'rounds' | 'plan' | 'untilPla
 const pad = (n: number) => String(n).padStart(2, '0');
 /** "2026-12-06 1405": the time a run started, for its folder and report. */
 const stamp = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}${pad(d.getMinutes())}`;
+type RunFolder = { improve: string; run: string; sep: string };
 
 /** The folder a run saves its rounds in, next to the project file: <dir>\Improve\<file name> <time>. Null for an unsaved project. */
-export function runFolder(filePath: string | null, name: string, at: Date): { improve: string; run: string; sep: string } | null {
+export function runFolder(filePath: string | null, name: string, at: Date): RunFolder | null {
   if (!filePath) return null;
   const sep = filePath.includes('\\') ? '\\' : '/';
   const cut = filePath.lastIndexOf(sep);
@@ -509,6 +529,23 @@ export function runFolder(filePath: string | null, name: string, at: Date): { im
   const safe = base.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim() || 'Project';
   const improve = `${dir}${sep}Improve`;
   return { improve, run: `${improve}${sep}${safe} ${stamp(at)}`, sep };
+}
+
+async function createRunFolder(backend: Backend, folder: RunFolder): Promise<RunFolder> {
+  // Browser project files use localStorage with implicit folders, shared by tabs on the same origin.
+  if (backend.kind === 'browser') return { ...folder, run: `${folder.run} ${newId()}` };
+  try { await backend.fsMkDir(folder.improve); }
+  catch (e) { if (!(await backend.fsStat(folder.improve))?.isDir) throw e; }
+  for (let n = 1; ; n++) {
+    const run = n === 1 ? folder.run : `${folder.run} (${n})`;
+    try {
+      await backend.fsMkDir(run);
+      return { ...folder, run };
+    } catch (e) {
+      // Only a successful mkdir claims a run folder, even when another app instance wins the race.
+      if (!(await backend.fsStat(run))) throw e;
+    }
+  }
 }
 
 /** A copy of `p` with form `formId` as an attempt proposes it (its form and code). */
@@ -538,6 +575,14 @@ export function gameProblem(r: ProbeResult | null, before: number | null): strin
 export async function runImprove(ide: IdeState, backend: Backend, settings: AiSettings, doc: Document, c: ImproveChoices,
   o: { suite?: readonly PlanTest[]; title?: string; /** No closing message box: the summary is returned (the AI Wizard). */ quiet?: boolean } = {}): Promise<ImproveResult & { summary: string }> {
   const t0 = Date.now();
+  const deadline = c.minutes > 0 ? t0 + c.minutes * 60_000 : Infinity;
+  const timeLimit = deadline === Infinity ? undefined : new AbortController();
+  const signal = timeLimit?.signal;
+  // A provider can finish after the deadline while the timer callback is still queued.
+  const deadlineReached = () => {
+    if (Date.now() >= deadline) timeLimit?.abort();
+    return signal?.aborted ?? false;
+  };
   const started = new Date();
   const log: string[] = [];
   const say = (text: string) => { log.push(`${clock(Date.now() - t0)}  ${text}`); };
@@ -550,30 +595,44 @@ export async function runImprove(ide: IdeState, backend: Backend, settings: AiSe
   const game = () => gameFormOf(ide.project, c.formId);
   /** Runs `task` in a progress dialog with the run's log; 'cancel' when its Cancel was pressed. */
   const phase = async <T>(title: string, now: string, task: (signal: AbortSignal, step: (t: string) => void) => Promise<T>): Promise<T | 'cancel'> => {
+    if (deadlineReached()) return 'cancel';
     const hold = progressDialog(doc, title, info, log, t0);
     const stop = new AbortController();
     void hold.result.then(r => { if (r === 'cancel') stop.abort(); });
+    const detach = onAiAbort(signal, () => stop.abort());
     hold.step(now);
     try {
       const out = await task(stop.signal, hold.step);
       return hold.cancelled() ? 'cancel' : out;
-    } finally { hold.close(); }
+    } finally { detach(); hold.close(); }
   };
 
   // the folder for the rounds and the report
-  const folder = c.snapshots ? runFolder(ide.filePath, project.name, started) : null;
-  let folderOk = false;
-  if (folder) {
-    for (const d of [folder.improve, folder.run]) await backend.fsMkDir(d).catch(() => { /* it is there already */ });
-    folderOk = true;
-  }
+  let saveProblem = '';
+  const saveFailed = (what: string, e: unknown): void => {
+    const detail = (e instanceof Error ? e.message : String(e)).replace(/^\d+\|/, '');
+    const message = `${what}: ${detail}`;
+    saveProblem ||= message;
+    say(message);
+  };
+  const base = c.snapshots ? runFolder(ide.filePath, project.name, started) : null;
+  const folder = base ? await createRunFolder(backend, base).catch(e => {
+    saveFailed('Could not create an improvement snapshot folder', e);
+    return null;
+  }) : null;
+  let savedAnything = false;
+  const write = async (name: string, text: string) => {
+    if (!folder) return;
+    await backend.writeTextFile(`${folder.run}${folder.sep}${name}`, text);
+    savedAnything = true;
+  };
   const from = ide.filePath && /[\\/]Improve[\\/]/.test(ide.filePath) ? ide.filePath.split(/[\\/]/).slice(-2).join('/') : undefined;
   const pictures = new Map<number, string>(), files = new Map<number, string>();
   let lastNotes: readonly RoundNote[] = [];
   const writeReport = async () => {
-    if (!folder || !folderOk) return;
+    if (!folder) return;
     const html = reportHtml({ project: project.name, goal: c.goal.trim(), started: stamp(started), from, settings: settingsText, notes: lastNotes, pictures, files });
-    await backend.writeTextFile(`${folder.run}${folder.sep}report.html`, html).catch(() => {});
+    await write('report.html', html);
   };
   let sprites: number | null = null;
 
@@ -592,8 +651,8 @@ export async function runImprove(ide: IdeState, backend: Backend, settings: AiSe
           if (url) messages = [messages[0], { role: 'user', content: [{ type: 'text', text: `${messages[1].content as string}
 The form now:` }, { type: 'image_url', image_url: { url } }] }];
         }
-        if (hold.cancelled()) return 'cancel';
-        return await runJsonConversation({ ide, backend, settings, doc, hold }, messages, reply => parseImprovePlan(reply, sizeInfo(c).maxItems),
+        if (hold.cancelled() || deadlineReached()) return 'cancel';
+        return await runJsonConversation({ ide, backend, settings, doc, hold, signal, deadlineReached }, messages, reply => parseImprovePlan(reply, sizeInfo(c).maxItems),
           review ? `Reviewing the program with ${settings.model}...` : `Planning the improvements with ${settings.model}...`);
       } finally { hold.close(); }
     },
@@ -605,7 +664,7 @@ The form now:` }, { type: 'image_url', image_url: { url } }] }];
       const auto: { outcome?: 'applied' | 'cancel' | 'error' | 'not understood'; message?: string } = {};
       let got: FormProposal | null = null;
       try {
-        await runFormConversation({ ide, backend, settings, doc, hold }, { first, itemId: c.formId, auto, propose: p => { got = p; },
+        await runFormConversation({ ide, backend, settings, doc, hold, signal, deadlineReached }, { first, itemId: c.formId, auto, propose: p => { got = p; },
           waitLabel: `Round ${round}${c.forks > 1 ? `, attempt ${attempt}` : ''}: asking ${settings.model || 'the AI'} for an improvement...` });
       } finally { hold.close(); }
       if (hold.cancelled() || auto.outcome === 'cancel') return 'cancel';
@@ -617,12 +676,12 @@ The form now:` }, { type: 'image_url', image_url: { url } }] }];
       const q = withProposal(ide.project, c.formId, cand.data as FormProposal);
       if (!q) return { ok: false, passed: 0, why: 'the proposed form could not be made' };
       const t = await tryProgram(q, backend, doc, { signal, onStep: step });
-      if (t.kind === 'cancel') return 'cancel' as const;
+      if (deadlineReached() || t.kind === 'cancel') return 'cancel' as const;
       if (t.kind === 'error') return { ok: false, passed: 0, why: `${t.fix.error.compile ? 'compile error' : `run-time error ${t.fix.error.number}`} (${t.fix.error.description}) ${t.where}` };
       let passed = 0;
       if (tests.length && t.kind === 'ok') {
         const r = await runPlanTests(q, backend, doc, tests, { signal, onStep: step });
-        if (r.kind === 'cancel') return 'cancel' as const;
+        if (deadlineReached() || r.kind === 'cancel') return 'cancel' as const;
         if (r.kind === 'fail') return { ok: false, passed: r.passed, why: `the test "${r.test.name}" fails: ${r.got}` };
         if (r.kind === 'error') return { ok: false, passed: 0, why: `${r.fix.error.description} ${r.where}` };
         if (r.kind === 'pass') passed = r.passed;
@@ -638,6 +697,12 @@ The form now:` }, { type: 'image_url', image_url: { url } }] }];
     }).then(r => (r === 'cancel' ? 'cancel' : r)),
     judge: async (cands, item) => {
       const hold = holdDialog(doc, `Comparing ${cands.length} attempts with ${settings.model}...`);
+      const stop = new AbortController();
+      const cancelled = new Promise<null>(resolve => {
+        stop.signal.addEventListener('abort', () => resolve(null), { once: true });
+      });
+      void hold.result.then(result => { if (result === 'cancel') stop.abort(); });
+      const detach = onAiAbort(signal, () => stop.abort());
       try {
         const parts: ContentPart[] = [{ type: 'text', text: [
           `The goal of an improvement run on a VB6 program: ${c.goal.trim()}`,
@@ -649,22 +714,25 @@ The form now:` }, { type: 'image_url', image_url: { url } }] }];
           const x = k.data as FormProposal;
           parts.push({ type: 'text', text: `\nAttempt ${i + 1}: ${k.what}\nChanges: ${describeOps(x.parsed).slice(0, 15).join('; ') || '(code only)'}\nCode:\n${short(x.parsed.code ?? '(unchanged)', 2500)}` });
           if (x.proposed && picturesOn(settings)) {
-            const url = await formPictures.render(x.proposed).catch(() => null);
+            const url = await Promise.race([formPictures.render(x.proposed).catch(() => null), cancelled]);
             if (url) parts.push({ type: 'text', text: `The form of attempt ${i + 1}:` }, { type: 'image_url', image_url: { url } });
           }
-          if (hold.cancelled()) return 0;
+          if (hold.cancelled() || stop.signal.aborted) return 'cancel';
         }
+        if (deadlineReached()) return 'cancel';
         const reply = await Promise.race([
-          backend.aiChat(settings.baseUrl, settings.apiKey, settings.model, [{ role: 'user', content: parts }], settings.thinking === 'server' ? undefined : settings.thinking, { maxTokens: Math.min(settings.maxTokens ?? 8192, 16384) }),
-          hold.result.then(() => ''),
+          backend.aiChat(settings.baseUrl, settings.apiKey, settings.model, [{ role: 'user', content: parts }], settings.thinking === 'server' ? undefined : settings.thinking,
+            { maxTokens: Math.min(settings.maxTokens ?? 8192, 16384), signal: stop.signal }),
+          cancelled,
         ]);
+        if (reply === null || hold.cancelled()) return 'cancel';
         const m = /BEST\s*:?\s*(\d+)/i.exec(stripThinking(reply)) ?? /\b(\d)\b/.exec(stripThinking(reply));
         const n = m ? Number(m[1]) - 1 : 0;
         return n >= 0 && n < cands.length ? n : 0;
-      } catch { return 0; } finally { hold.close(); }
+      } catch { return hold.cancelled() || stop.signal.aborted ? 'cancel' : 0; } finally { detach(); hold.close(); }
     },
     apply: (cand, round) => { ide.stack.execute(formOpsToCommand(ide.project, c.formId, (cand.data as FormProposal).parsed, `Improve round ${round}`)); },
-    check: (tests, request, dropped) => runAndFix(ide, backend, settings, doc, { rounds: FIX_ROUNDS, tests, request, onDropped: dropped }),
+    check: (tests, request, dropped) => runAndFix(ide, backend, settings, doc, { rounds: FIX_ROUNDS, tests, request, onDropped: dropped, signal, deadlineReached }),
     game: async () => {
       const g = game();
       if (!g) return null;
@@ -677,26 +745,30 @@ The form now:` }, { type: 'image_url', image_url: { url } }] }];
     },
     snapshot: async (round, notes) => {
       lastNotes = [...notes];
-      if (round === 0 && game()) {
+      if (round === 0 && !deadlineReached() && game()) {
         // the sprites the game shows before the run: a round after which it shows none has broken it
-        const r = await probeGame(ide.project, backend, doc, 'click', { formName: game()!.name }).catch(() => null);
+        const r = await probeGame(ide.project, backend, doc, 'click', { formName: game()!.name, signal }).catch(() => null);
         sprites = r?.spriteCount ?? null;
       }
-      if (!folder || !folderOk) return;
+      if (!folder) return;
       const form = ide.project.forms.find(f => f.id === c.formId);
       if (form) { const url = await formPictures.render(form).catch(() => null); if (url) pictures.set(round, url); }
       const name = `round-${pad(round)}.vbb`;
-      try { await backend.writeTextFile(`${folder.run}${folder.sep}${name}`, serializeProject(ide.project)); files.set(round, name); }
-      catch (e) { say(`Could not save ${name}: ${e instanceof Error ? e.message : String(e)}`); }
-      await writeReport();
+      try { await write(name, serializeProject(ide.project)); files.set(round, name); }
+      catch (e) { saveFailed(`Could not save ${name}`, e); }
+      await writeReport().catch(() => {});   // the final write retries the report and records any failure
     },
     now: () => Date.now(),
   };
-  const r = await improveLoop(ide, c, steps, { log: say, suite: o.suite });
+  const timer = timeLimit && setTimeout(() => timeLimit.abort(), Math.max(0, deadline - Date.now()));
+  let r: ImproveResult;
+  try { r = await improveLoop(ide, c, steps, { log: say, suite: o.suite, deadlineReached }); }
+  finally { clearTimeout(timer); }
   lastNotes = r.notes;
-  await writeReport();
-  if (folder && folderOk) await backend.writeTextFile(`${folder.run}${folder.sep}log.txt`, `${settingsText}\nGoal: ${c.goal.trim()}\n\n${log.join('\n')}\n`).catch(() => {});
-  const summary = improveSummary(r, c, folder && folderOk && files.size ? folder.run : null);
+  await writeReport().catch(e => saveFailed('Could not save report.html', e));
+  await write('log.txt', `${settingsText}\nGoal: ${c.goal.trim()}\n\n${log.join('\n')}\n`).catch(e => saveFailed('Could not save log.txt', e));
+  const partial = saveProblem && folder && savedAnything ? `\nSome files were saved in:\n${folder.run}` : '';
+  const summary = improveSummary(r, c, saveProblem ? null : folder?.run) + (saveProblem ? `\n\n${saveProblem}${partial}` : '');
   sessionLog.write('Improve the Program', `${summary}\n\n${log.join('\n')}`);
   if (!o.quiet) await messageBox98(doc, { prompt: summary, title: o.title ?? 'Improve the Program', buttons: r.ended === 'done' ? 64 : 48 });
   return { ...r, summary };

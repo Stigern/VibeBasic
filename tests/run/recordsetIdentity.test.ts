@@ -1,6 +1,8 @@
 import { expect, test } from 'vitest';
 import { DbSession } from '../../src/run/data/dbSession';
+import { DataGridControl } from '../../src/run/data/dataGrid';
 import { RecordsetObject } from '../../src/run/data/recordset';
+import { Null, VBArray } from '../../src/lang/values';
 import { FakeDb } from './fakeDb';
 
 // SQLite 3.54 disallows adding a column named rowid with ALTER TABLE.
@@ -21,6 +23,45 @@ async function open(setup: string, source: string, db = new FakeDb()) {
   const rs = await RecordsetObject.open(conn, source, { flavor: 'ado' });
   return { rs, sqlite };
 }
+
+test('standalone DataGrid bindings unsubscribe, including after rebinding the same recordset', async () => {
+  const { rs } = await open("CREATE TABLE T (Name TEXT); INSERT INTO T VALUES ('Ann'), ('Bob')", 'T');
+  let positionChanges = 0;
+  let rowChanges = 0;
+  const grid = new DataGridControl({
+    props: {}, name: 'DataGrid1', source: () => null,
+    send: patch => { if ('GridRows' in patch) rowChanges++; else if ('GridRow' in patch) positionChanges++; },
+    raise: async () => {}, msgBox: async () => 0,
+  });
+  for (let i = 0; i < 20; i++) {
+    grid.bindRecordset(rs);
+    grid.bindRecordset(rs);
+    grid.bindRecordset(null);
+  }
+  grid.bindRecordset(rs);
+  positionChanges = rowChanges = 0;
+  await rs.callMethod('MoveNext', []);
+  await rs.setMember('Filter', [], "Name = 'Ann'");
+  expect([positionChanges, rowChanges]).toEqual([2, 1]);
+  grid.dispose();
+  await rs.callMethod('MoveFirst', []);
+  await rs.setMember('Filter', [], 0);
+  expect([positionChanges, rowChanges]).toEqual([2, 1]);
+});
+
+test('bulk recordset reads infer each untyped column once per operation', async () => {
+  const { rs } = await open('CREATE TABLE T (id INTEGER); INSERT INTO T VALUES (1), (2), (3)',
+    'SELECT NULL AS OptionalValue, id + 0 AS Computed FROM T');
+  const actualKind = rs.kindOf.bind(rs);
+  let calls = 0;
+  rs.kindOf = index => { calls++; return actualKind(index); };
+  expect(rs.rowValues()).toEqual([[Null, 1], [Null, 2], [Null, 3]]);
+  expect(calls).toBe(2);
+  calls = 0;
+  const rows = await rs.callMethod('GetRows', []) as VBArray;
+  expect([rows.get([0, 0]), rows.get([1, 2])]).toEqual([Null, 3]);
+  expect(calls).toBe(2);
+});
 
 test('editing and deleting a selected 64-bit rowid leaves its neighbor intact', async () => {
   const { rs, sqlite } = await open(`

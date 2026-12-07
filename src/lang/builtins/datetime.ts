@@ -56,7 +56,12 @@ function fullYear(y: number): number {
   return y;
 }
 
-def('DateSerial', 3, 3, a => dateFrom(fullYear(intArg(a[0])), intArg(a[1]), intArg(a[2])));
+def('DateSerial', 3, 3, a => {
+  const d = dateFrom(fullYear(intArg(a[0])), intArg(a[1]), intArg(a[2]));
+  const year = dateParts(d.serial).y;
+  if (!(year >= 100 && year <= 9999)) throw new VBRuntimeError(5);
+  return d;
+});
 def('TimeSerial', 3, 3, a => date(dateFrom(1899, 12, 30, intArg(a[0]), intArg(a[1]), intArg(a[2])).serial));
 def('DateValue', 1, 1, a => (isNullV(plain(a[0])) ? Null : date(dateDay(serialOf(a[0])))));
 def('TimeValue', 1, 1, a => {

@@ -8,7 +8,9 @@ import { createPropertiesWindow } from '../../src/ide/properties';
 import { showProjectProperties } from '../../src/ide/projectDialogs';
 import { showOptions } from '../../src/ide/optionsDialog';
 import { BrowserBackend } from '../../src/backend/browserBackend';
+import { setSpriteCmd } from '../../src/model/commands';
 import { messageBox98 } from '../../src/ui98/dialogs';
+import { createMenubar } from '../../src/ui98/menubar';
 
 vi.mock('../../src/ui98/dialogs', async orig => ({ ...(await orig<typeof import('../../src/ui98/dialogs')>()), messageBox98: vi.fn() }));
 const box = vi.mocked(messageBox98);
@@ -101,6 +103,46 @@ test('selecting a row selects the form; context menu removes it', () => {
   detach();
   expect(ide.project.forms.map(f => f.name)).toEqual(['Form2']);
   expect(labels()).toContain('Form2 (Form2)');
+});
+
+test('Project > Remove targets the selected sprite and Undo restores it', () => {
+  const actions: IdeActions = {};
+  registerProjectActions(ide, actions, { mdiHost: host });
+  createProjectExplorer(host, ide);
+  addForm(ide);
+  ide.stack.execute(setSpriteCmd('player', 'sprite:hero'));
+  ide.stack.execute(setSpriteCmd('coin', 'sprite:coin'));
+  const bar = document.createElement('div');
+  document.body.appendChild(bar);
+  createMenubar(bar, buildMenus(actions, ide));
+
+  const sprite = [...host.querySelectorAll('.pe98-sprite')].find(row => row.textContent === '@player')!;
+  sprite.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+  const project = [...bar.querySelectorAll<HTMLElement>('.mb98-top')].find(item => item.textContent === 'Project')!;
+  project.click();
+  const remove = [...bar.querySelectorAll<HTMLElement>('.menu98-label')].find(item => item.textContent?.startsWith('Remove '))!;
+  remove.click();
+
+  expect(ide.project.forms.map(f => f.name)).toEqual(['Form1', 'Form2']);
+  expect(remove.textContent).toBe('Remove @player');
+  expect(ide.project.sprites).toEqual({ coin: 'sprite:coin' });
+  expect(labels()).not.toContain('@player');
+  ide.stack.undo();
+  expect(ide.project.sprites).toEqual({ player: 'sprite:hero', coin: 'sprite:coin' });
+  expect(labels()).toContain('@player');
+});
+
+test('the Explorer tooltip follows a sprite look through save, Undo and Redo', () => {
+  createProjectExplorer(host, ide);
+  const tooltip = () => host.querySelector<HTMLElement>('.pe98-sprite')!.title;
+  ide.stack.execute(setSpriteCmd('player', 'sprite:hero'));
+  expect(tooltip()).toContain('sprite:hero');
+  ide.stack.execute(setSpriteCmd('player', 'sprite:coin'));
+  expect(tooltip()).toContain('sprite:coin');
+  ide.stack.undo();
+  expect(tooltip()).toContain('sprite:hero');
+  ide.stack.redo();
+  expect(tooltip()).toContain('sprite:coin');
 });
 
 test('project properties: invalid name rejected, valid change is one undo step', async () => {

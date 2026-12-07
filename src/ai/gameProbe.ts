@@ -79,6 +79,7 @@ export const probeOutcome = (r: ProbeResult): string =>
 export async function probeGame(project: Project, base: Backend, doc: Document, request: string,
   o: { formName?: string; signal?: AbortSignal; warmupMs?: number; stepMs?: number;
     /** Told each action as it starts (the waiting dialog shows it). */ onStep?: (what: string) => void } = {}): Promise<ProbeResult | null> {
+  if (o.signal?.aborted) return null;
   const p: Project = structuredClone(project);
   // the form under test starts the copy
   const form = p.forms.find(f => f.name.toLowerCase() === (o.formName ?? p.startupForm).toLowerCase()) ?? p.forms[0];
@@ -88,7 +89,7 @@ export async function probeGame(project: Project, base: Backend, doc: Document, 
   p.startupForm = form.name;
   const printed: string[] = [];
   let collecting: string[] | null = null;
-  const t: TryRun = openTry(p, base, doc, { onPrint: text => {
+  const t: TryRun = openTry(p, base, doc, { signal: o.signal, onPrint: text => {
     if (text.startsWith(MARK)) collecting?.push(text.slice(1));
     else printed.push(text.replace(/\r?\n$/, ''));
   } });
@@ -187,7 +188,7 @@ async function probe3d(p: Project, form: FormDef, gameDef: ControlDef, base: Bac
   p.startupForm = form.name;
   const printed: string[] = [];
   let collecting: string[] | null = null;
-  const t: TryRun = openTry(p, base, doc, { onPrint: text => {
+  const t: TryRun = openTry(p, base, doc, { signal: o.signal, onPrint: text => {
     if (text.startsWith(MARK)) collecting?.push(text.slice(1));
     else printed.push(text.replace(/\r?\n$/, ''));
   } });

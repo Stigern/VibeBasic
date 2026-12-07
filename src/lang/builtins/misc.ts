@@ -102,9 +102,14 @@ def('Switch', 2, 100, a => {
 });
 
 /** Array(...): lower bound from the calling module's Option Base. */
-def('Array', 0, 100, (a, ctx) => {
+def('Array', 0, 100, (a, ctx, types) => {
   const lo = ctx.optionBase ?? 0;
   const arr = new VBArray('Variant', [[lo, lo + a.length - 1]]);
-  a.forEach((v, i) => arr.set([lo + i], v === undefined ? Empty : plain(v)));
+  a.forEach((v, i) => {
+    const idx = [lo + i];
+    arr.set(idx, v === undefined ? Empty : plain(v));
+    const subtype = types?.[i];
+    if (typeof v === 'number' && subtype !== undefined) arr.noteSub(idx, subtype);
+  });
   return arr as VBValue;
-});
+}, { types: true });

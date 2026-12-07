@@ -97,17 +97,25 @@ export function compileProblems(modules: CheckModule[], opts: CompileCheckOption
   const out: CompileProblem[] = [];
   const std = modules.filter(m => m.kind === 'module');
   const classes = new Set(modules.filter(m => m.kind === 'class').map(m => lc(m.name)));
+  type DeclaredType = 'record' | 'enum';
+  const localTypes = new Map<CheckModule, Map<string, DeclaredType>>();
+  const projectTypes = new Map<string, DeclaredType>();
+  for (const m of [...std, ...modules.filter(m => m.kind !== 'module')]) {
+    const own = new Map<string, DeclaredType>();
+    for (const d of m.ast.enums) own.set(lc(d.name), 'enum');
+    for (const d of m.ast.types) own.set(lc(d.name), 'record');
+    localTypes.set(m, own);
+    for (const [name, type] of own) if (!projectTypes.has(name)) projectTypes.set(name, type);
+  }
 
   /** A type as the interpreter resolves it: a name of a Type is a record, of an Enum a Long (program.ts resolveType). */
   const resolveType = (t: VBTypeName | undefined, m: CheckModule): VBTypeName => {
     if (t === undefined) return 'Variant';
     if (typeof t === 'string' || 'userType' in t) return t;
     const k = lc(t.objectType);
-    const order = [m, ...std.filter(x => x !== m), ...modules.filter(x => x !== m && x.kind !== 'module')];
-    for (const x of order) {
-      if (x.ast.types.some(d => lc(d.name) === k)) return { userType: t.objectType };
-      if (x.ast.enums.some(d => lc(d.name) === k)) return 'Long';
-    }
+    const type = localTypes.get(m)?.get(k) ?? projectTypes.get(k);
+    if (type === 'record') return { userType: t.objectType };
+    if (type === 'enum') return 'Long';
     return t;
   };
   /** Type and array-ness the rules can compare: scalars and records; null for objects and unknown types. */

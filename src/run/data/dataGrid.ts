@@ -105,9 +105,9 @@ export class DataGridControl implements RichControl {
   private cols: Column[] = [];
   /** The fields the columns were made for (a new set of fields makes new columns). */
   private fieldsKey = '';
-  private src: DataControl | null = null;
   /** `Set DataGrid1.DataSource = rs`: a recordset made in code (no data control). */
   private free: RecordsetObject | null = null;
+  private unobserve?: () => void;
   private col = 0;
   private readonly columns = new ColumnsObject(this);
   private busy = false;
@@ -116,24 +116,23 @@ export class DataGridControl implements RichControl {
 
   private rs(): RecordsetObject | null {
     if (this.free) return this.free.isClosed ? null : this.free;
-    return (this.src ?? this.h.source())?.recordset() ?? null;
+    return this.h.source()?.recordset() ?? null;
   }
 
   /** The grid shows a recordset made in code (null: its DataSource again). It follows the recordset's moves and changes: the
    *  grid is told after its owner, if it has one. */
   bindRecordset(rs: RecordsetObject | null): void {
-    if (!rs && !this.free) return;
-    this.free = rs;
-    if (rs) {
-      const prev = rs.owner;
-      const grid = this;
-      rs.owner = {
-        before: (r, a) => prev?.before(r, a) ?? Promise.resolve(true),
-        async after(r, a, moved) { await prev?.after(r, a, moved); if (grid.free === r) grid.h.send(grid.cursor()); },
-        rowsChanged(r) { prev?.rowsChanged(r); if (grid.free === r) { grid.syncColumns(r); grid.sendAll(); } },
-      };
+    if (rs !== this.free) {
+      this.unobserve?.();
+      this.free = rs;
+      this.unobserve = rs?.observe(kind => {
+        if (kind === 'rows') {
+          this.syncColumns(rs);
+          this.sendAll();
+        } else this.h.send(this.cursor());
+      });
+      this.fieldsKey = '\u0001';
     }
-    this.fieldsKey = '\u0001';
     this.syncColumns(this.rs());
     this.sendAll();
   }
@@ -195,9 +194,7 @@ export class DataGridControl implements RichControl {
   }
 
   dataNotify(src: DataControl, kind: 'reposition' | 'rows'): void {
-    if (src.name.toLowerCase() !== String(this.h.props.DataSource ?? '').toLowerCase()) return;
-    this.src = src;
-    this.free = null;
+    if (this.free || this.h.source() !== src) return;
     if (kind === 'rows') {
       this.syncColumns(src.recordset());
       this.sendAll();
@@ -250,16 +247,28 @@ export class DataGridControl implements RichControl {
     const rs = this.rs(), c = this.cols[i];
     if (!rs || !c) return;
     if (this.h.props.AllowUpdate === false || c.locked) throw new VBRuntimeError(3027);
+    const source = this.h.props.DataSource, target = rs.updateTarget;
+    const stillCurrent = () => this.h.props.DataSource === source && this.rs() === rs && rs.updateTarget === target;
     const old = this.cellValue(i);
     const cancel = new VBRef(0);
     await this.h.raise('BeforeColUpdate', [new VBRef(i), new VBRef(old), cancel]);
-    if (toBool(cancel.value)) { this.sendAll(); return; }
-    rs.setValues(new Map([[c.field, value]]));
+    if (toBool(cancel.value) || !stillCurrent()) { this.sendAll(); return; }
+    const edit = rs.stageCell(c.field, value);
+    const stillEditing = () => stillCurrent() && edit.isPending();
+    const abandonEdit = () => { edit.undo(); this.sendAll(); };
     await this.h.raise('AfterColUpdate', [new VBRef(i)]);
+    if (!stillEditing()) return abandonEdit();
     const cancel2 = new VBRef(0);
     await this.h.raise('BeforeUpdate', [cancel2]);
+    if (!stillEditing()) return abandonEdit();
     if (toBool(cancel2.value)) { await rs.callMethod('CancelUpdate', []); this.sendAll(); return; }
-    await rs.saveEdit();
+    // DAO's Validate can move the recordset during SaveEdit, before the recordset commits its buffer.
+    let stale = false;
+    await rs.saveEdit(() => {
+      stale = !stillEditing();
+      return !stale;
+    });
+    if (stale) return abandonEdit();
     await this.h.raise('AfterUpdate', []);
   }
 
@@ -343,8 +352,6 @@ export class DataGridControl implements RichControl {
   call(name: string): VBValue | Promise<VBValue> | undefined {
     if (name === 'rebind') {
       this.fieldsKey = '\u0001';
-      const src = this.h.source();
-      if (src) this.src = src;
       this.syncColumns(this.rs());
       this.sendAll();
       return Empty;
@@ -353,5 +360,9 @@ export class DataGridControl implements RichControl {
     return undefined;
   }
 
-  dispose(): void { /* nothing held */ }
+  dispose(): void {
+    this.unobserve?.();
+    this.unobserve = undefined;
+    this.free = null;
+  }
 }

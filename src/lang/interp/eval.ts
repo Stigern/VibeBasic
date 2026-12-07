@@ -7,6 +7,7 @@ import { argNames, argumentIndex, type BinaryExpr, type CallOrIndex, type Expr, 
 import { VBRuntimeError } from '../errors';
 import { BUILTINS, CONSTANTS } from '../builtins';
 import { BUILTIN_CLASSES } from '../builtins/collection';
+import type { NumericVariantSubtype } from '../fileio/binary';
 import {
   Empty, Missing, Null, Nothing, NothingT, RefContainer, VBArray, VBRecord, VBRef, dateParts, isObject, parseDate, single7, toCurrency, toNumber,
   toSingle, type VBValue,
@@ -1011,6 +1012,14 @@ function valueArg(f: Frame, p: Param, a: Expr, value: VBValue): BoundArg {
   return { value: sub === 'Single' ? shown(f, a, value) : value, sub: sub as StaticType };
 }
 
+/** The array of a named variable, when the name does not call a procedure or property. */
+function namedArray(f: Frame, target: NameExpr): VBArray | null {
+  if (f.returnVar && lc(target.name) === lc(f.proc!.name)) return null;
+  const b = bindingOf(f, target, true);
+  const array = b instanceof Variable ? b.value : undefined;
+  return array instanceof VBArray ? array : null;
+}
+
 /** A by-reference argument: the slot of a variable, array element or record field; null for other expressions. */
 function* refOf(f: Frame, e: Expr): Gen<BoundArg | null> {
   if ((e as { paren?: boolean }).paren) return null;   // `Foo (x)`: a value
@@ -1021,14 +1030,11 @@ function* refOf(f: Frame, e: Expr): Gen<BoundArg | null> {
     return null;
   }
   if (e.kind === 'call' && e.target.kind === 'name') {
-    const key = lc(e.target.name);
-    if (f.returnVar && key === lc(f.proc!.name)) return null;
-    const b = bindingOf(f, e.target, true);
-    if (b instanceof Variable && b.value instanceof VBArray) {
-      const arr = b.value;
-      const idx = yield* evalIndices(f, e.args);
-      arr.get(idx); // range check now, like VB
-      return { slot: new ElementSlot(arr, idx), type: arr.elemType };
+    const array = namedArray(f, e.target);
+    if (array) {
+      const index = yield* evalIndices(f, e.args);
+      array.get(index); // range check now, like VB
+      return { slot: new ElementSlot(array, index), type: array.elemType };
     }
     return null;
   }
@@ -1041,6 +1047,71 @@ function* refOf(f: Frame, e: Expr): Gen<BoundArg | null> {
       return { slot: new FieldSlot(f.rt, base, key), type: info.type, isArray: info.isArray };
     }
     return null;
+  }
+  return null;
+}
+
+interface FileGetDestination {
+  current: VBValue;
+  type: VBTypeName;
+  fixedLength?: number;
+  store(value: VBValue, subtype?: NumericVariantSubtype): Gen<void>;
+}
+
+function* fileGetElement(f: Frame, array: VBArray, args: (Expr | MissingArg)[], type: VBTypeName, fixedLength?: number): Gen<FileGetDestination> {
+  const slot = new ElementSlot(array, yield* evalIndices(f, args));
+  return {
+    current: slot.value, type, fixedLength,
+    *store(value, subtype) {
+      slot.value = value instanceof VBRecord ? value.clone() : plain(value);
+      if (array.elemType === 'Variant') array.noteSub(slot.index, subtype);
+    },
+  };
+}
+
+/** A Get destination whose coordinates can be captured once before the file read. Other forms use normal assignment. */
+export function* fileGetDestination(f: Frame, target: Expr): Gen<FileGetDestination | null> {
+  if (target.kind === 'name') {
+    const b = bindingOf(f, target) ?? implicitVariable(f, target);
+    if (b instanceof Variable && !b.opts.isConst && b.type === 'Variant') return {
+      current: yield* bindingValue(f, b, target), type: b.type,
+      *store(value, subtype) {
+        assignVariable(b, value, false);
+        b.sub = subtype;
+        b.subOf = b.value;
+      },
+    };
+    return null;
+  }
+  if (target.kind === 'call') {
+    const subject = target.target;
+    if (subject.kind === 'name') {
+      const array = namedArray(f, subject);
+      return array ? yield* fileGetElement(f, array, target.args, array.elemType, array.fixedLength) : null;
+    }
+    // Put uses the Variant file layout for indexed members and nested array expressions.
+    let current: VBValue;
+    if (subject.kind === 'member' || subject.kind === 'withMember') {
+      const base = subject.kind === 'member' ? yield* memberBase(f, subject.object) : withObject(f);
+      const array = base instanceof VBRecord ? getField(base, subject.name)
+        : base instanceof ModuleRef ? base.module.vars.get(lc(subject.name))?.value : undefined;
+      if (array instanceof VBArray) return yield* fileGetElement(f, array, target.args, 'Variant');
+      current = yield* memberGet(f, base, subject.name, target.args);
+    } else {
+      const value = yield* evalExpr(f, subject);
+      if (value instanceof VBArray) return yield* fileGetElement(f, value, target.args, 'Variant');
+      current = yield* indexValue(f, value, target.args);
+    }
+    return { current, type: 'Variant', store: value => assign(f, target, value, false) };
+  }
+  if (target.kind === 'member') {
+    const base = yield* memberBase(f, target.object);
+    if (base instanceof ModuleRef || base instanceof EnumRef) return null;
+    const field = base instanceof VBRecord ? f.rt.typeInfo(base.typeName).fields.get(lc(target.name)) : undefined;
+    return {
+      current: yield* memberGet(f, base, target.name, null), type: field?.type ?? 'Variant', fixedLength: field?.fixedLength,
+      store: value => memberSet(f, base, target.name, [], value, false),
+    };
   }
   return null;
 }

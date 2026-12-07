@@ -3,13 +3,14 @@
 
 import type { Expr, PrintItem, Stmt, VBTypeName } from '../ast';
 import { VBRuntimeError } from '../errors';
+import type { DecodedRecord } from '../fileio/binary';
 import { writeItemText } from '../fileio/textFormat';
 import { PrintLine } from '../printFormat';
 import { VBArray, VBRecord, bankers, isDate, toNumber, toStr, vbTypeName, type VBValue } from '../values';
 import type { Gen } from './driver';
-import { assign, classPlain, evalExpr, lookup } from './eval';
+import { assign, classPlain, evalExpr, fileGetDestination, lookup } from './eval';
 import { Frame, Variable, lc } from './scope';
-import { bigSingleText, shown } from './staticTypes';
+import { bigSingleText, reportedType, shown } from './staticTypes';
 
 /** What print items are written to: a text line (Debug.Print, Print #) or the pieces of a Print on an object. */
 export type PrintSink = Pick<PrintLine, 'addItem' | 'addSemicolon' | 'addComma' | 'addSpc' | 'addTab'>;
@@ -124,17 +125,22 @@ export function* execFileStmt(f: Frame, s: Stmt): Gen<void> {
     case 'getFile': case 'putFile': {
       const num = yield* fileNum(f, s.file);
       const rec = s.rec ? bankers(toNumber(yield* evalExpr(f, s.rec))) : undefined;
-      const cur = yield* evalExpr(f, s.target);
+      const dest = s.kind === 'getFile' ? yield* fileGetDestination(f, s.target) : null;
+      const cur = dest ? dest.current : yield* evalExpr(f, s.target);
       if (s.kind === 'putFile') {
         const { type, fixedLength } = isTarget(s.target) ? yield* targetType(f, s.target) : { type: valueType(cur), fixedLength: undefined };
         // a Variant variable holding a record or an array writes it as that (no Variant tag)
         const t = type === 'Variant' && (cur instanceof VBRecord || cur instanceof VBArray) ? valueType(cur) : type;
-        yield files.put(num, rec, cur, t, fixedLength);
+        const subtype = t === 'Variant' && typeof cur === 'number' ? reportedType(f, s.target) : undefined;
+        yield files.put(num, rec, cur, t, fixedLength, subtype);
         return;
       }
-      const { type, fixedLength } = yield* targetType(f, s.target);
-      const v = (yield files.get(num, rec, cur, type, fixedLength)) as VBValue;
-      if (!(v instanceof VBArray)) yield* assign(f, s.target, v, false);   // arrays are filled in place
+      const { type, fixedLength } = dest ?? (yield* targetType(f, s.target));
+      const { value, subtype } = (yield files.get(num, rec, cur, type, fixedLength)) as DecodedRecord;
+      if (!(value instanceof VBArray)) {   // arrays are filled in place
+        if (dest) yield* dest.store(value, subtype);
+        else yield* assign(f, s.target, value, false);
+      }
       return;
     }
     case 'seekFile': {

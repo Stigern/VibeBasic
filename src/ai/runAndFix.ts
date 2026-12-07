@@ -10,7 +10,7 @@ import type { IdeState } from '../ide/ideState';
 import { compositeCmd, setCodeCmd } from '../model/commands';
 import type { ControlDef, Project } from '../model/types';
 import { messageBox98 } from '../ui98/dialogs';
-import { type ErrorToFix, type Hold, exclusive, holdDialog, runCodeConversation, settingsOrSetup } from './askDialog';
+import { type ErrorToFix, type Hold, exclusive, holdDialog, onAiAbort, runCodeConversation, settingsOrSetup } from './askDialog';
 import { liveContextTokens } from './detect';
 import { buildCodeRequest, buildFixRequest } from './context';
 import { openTry, settle, type TryRun } from './tryRun';
@@ -48,7 +48,8 @@ export async function clickControl(t: TryRun, formName: string, c: ControlDef): 
 export async function tryProgram(project: Project, base: Backend, doc: Document,
   o: { signal?: AbortSignal; values?: readonly string[]; pauseMs?: number; onStep?: (text: string) => void } = {}): Promise<Trial> {
   const pause = o.pauseMs ?? 60;
-  const t = openTry(project, base, doc);
+  if (o.signal?.aborted) return { kind: 'cancel' };
+  const t = openTry(project, base, doc, { signal: o.signal });
   const { session } = t;
   const result = (where: string): Trial | null => {
     if (o.signal?.aborted) return { kind: 'cancel' };
@@ -134,7 +135,7 @@ export async function runPlanTests(project: Project, base: Backend, doc: Documen
   for (const [i, test] of tests.entries()) {
     if (o.signal?.aborted) return { kind: 'cancel' };
     step(`Test ${i + 1} of ${tests.length}: ${test.name}`);
-    const t = openTry(project, base, doc);
+    const t = openTry(project, base, doc, { signal: o.signal });
     try {
       const stopped = (where: string): TestRun | null => {
         if (o.signal?.aborted) return { kind: 'cancel' };
@@ -261,7 +262,7 @@ export function testFixPrompt(test: PlanTest, got: string, request?: string): st
  * fixes. `onEvent` gets each log line.
  */
 export async function runAndFix(ide: IdeState, backend: Backend, settings: AiSettings, doc: Document,
-  o: { rounds?: number; trial?: typeof tryProgram; tests?: readonly PlanTest[]; request?: string; runTests?: typeof runPlanTests;
+  o: { rounds?: number; signal?: AbortSignal; deadlineReached?: () => boolean; trial?: typeof tryProgram; tests?: readonly PlanTest[]; request?: string; runTests?: typeof runPlanTests;
     onEvent?: (text: string) => void;
     /** Told each test case that was left out because it cannot pass or the AI found it wrong. */ onDropped?: (test: PlanTest) => void } = {}): Promise<RunAndFixResult> {
   const rounds = o.rounds ?? (settings.effort ? effortProfile(settings.effort).runFixRounds : RUN_AND_FIX_ROUNDS);
@@ -280,16 +281,19 @@ export async function runAndFix(ide: IdeState, backend: Backend, settings: AiSet
     + (total ? `  \u00b7  ${total} test cases` : '');
   const testStats = (passed: number, skipped: number) => (total ? { tests: { total, passed, skipped, wrong } } : {});
   let fixed = 0;
+  let stop: AbortController | undefined;
+  const detach = onAiAbort(o.signal, () => stop?.abort());
   try {
     for (let round = 0; ; round++) {
+      if (o.deadlineReached?.() || o.signal?.aborted) return { outcome: 'cancel', fixed };
       const title = round === 0 ? 'Trying the program...' : `Trying the program again (after fix ${round} of ${rounds})...`;
       const hold = progressDialog(doc, title, info, log, t0);
-      const stop = new AbortController();
-      void hold.result.then(r => { if (r === 'cancel') stop.abort(); });
+      const trialStop = stop = new AbortController();
+      void hold.result.then(r => { if (r === 'cancel') trialStop.abort(); });
       let t: Trial;
-      try { t = await trial(project, backend, doc, { signal: stop.signal, onStep: hold.step }); }
+      try { t = await trial(project, backend, doc, { signal: trialStop.signal, onStep: hold.step }); }
       catch (e) { hold.close(); return { outcome: 'gave up', fixed, detail: e instanceof Error ? e.message : String(e) }; }
-      if (hold.cancelled() || t.kind === 'cancel' || ide.project !== project) { hold.close(); return { outcome: 'cancel', fixed }; }
+      if (o.deadlineReached?.() || trialStop.signal.aborted || hold.cancelled() || t.kind === 'cancel' || ide.project !== project) { hold.close(); return { outcome: 'cancel', fixed }; }
       if (t.kind === 'blocked') { note(`Stopped: ${t.what} is not used while trying.`); hold.close(); return { outcome: 'blocked', fixed, detail: t.what }; }
       /** A failed test case to fix (when the try itself found no error). */
       let failed: Extract<TestRun, { kind: 'fail' }> | null = null;
@@ -297,9 +301,9 @@ export async function runAndFix(ide: IdeState, backend: Backend, settings: AiSet
         note('No run-time errors.');
         if (!tests.length) { hold.close(); return { outcome: 'ok', fixed, ...testStats(0, 0) }; }
         let r: TestRun;
-        try { r = await testRun(project, backend, doc, tests, { signal: stop.signal, onStep: hold.step }); }
+        try { r = await testRun(project, backend, doc, tests, { signal: trialStop.signal, onStep: hold.step }); }
         catch (e) { hold.close(); return { outcome: 'gave up', fixed, detail: e instanceof Error ? e.message : String(e) }; }
-        if (hold.cancelled() || r.kind === 'cancel' || ide.project !== project) { hold.close(); return { outcome: 'cancel', fixed }; }
+        if (trialStop.signal.aborted || hold.cancelled() || r.kind === 'cancel' || ide.project !== project) { hold.close(); return { outcome: 'cancel', fixed }; }
         if (r.kind === 'blocked') { note(`Stopped: ${r.what} is not used while testing.`); hold.close(); return { outcome: 'blocked', fixed, detail: r.what }; }
         if (r.kind === 'pass') {
           for (const s of r.skipped) note(`Test left out: ${s}.`);
@@ -355,7 +359,7 @@ export async function runAndFix(ide: IdeState, backend: Backend, settings: AiSet
       note(`Asking ${settings.model || 'the AI'} for fix ${round + 1} of ${rounds}...`);
       hold.step(`waiting for ${settings.model || 'the AI'}`);
       const auto: NonNullable<Parameters<typeof runCodeConversation>[1]['auto']> = {};
-      try { await runCodeConversation({ ide, backend, settings, doc, hold }, { first, itemId: item.id, codeWin: codeOf(item, line), mode: 'fix', auto, waitLabel }); }
+      try { await runCodeConversation({ ide, backend, settings, doc, hold, signal: o.signal, deadlineReached: o.deadlineReached }, { first, itemId: item.id, codeWin: codeOf(item, line), mode: 'fix', auto, waitLabel }); }
       finally { hold.close(); }
       if (auto.outcome === 'cancel') return { outcome: 'cancel', fixed };
       if (failed && auto.outcome !== 'applied' && auto.reply && new RegExp(TEST_IS_WRONG, 'i').test(auto.reply)) {
@@ -372,6 +376,7 @@ export async function runAndFix(ide: IdeState, backend: Backend, settings: AiSet
       note(`Fix ${fixed} applied to ${item.name}.`);
     }
   } finally {
+    detach();
     // one undo step: the code goes back to where it was, then the fixes are applied as one command
     const cmds = [...before].flatMap(([id, old]) => {
       const it = itemOf(id);
@@ -409,7 +414,7 @@ export async function runAndFixAndReport(ide: IdeState, backend: Backend, settin
   }
   if (r.outcome === 'ok' && r.fixed) await say(`The program was tried and ${fixes} fixed${undo}.${steps}`, 64);
   else if (r.outcome === 'ok' && o.always) await say(`The program was tried and ran without run-time errors. Every text box got a number, nothing and text, and every button was clicked except the ones that close the program.${steps}`, 64);
-  else if (r.outcome === 'blocked' && o.always) await say(`The program was tried${r.fixed ? ` and ${fixes} fixed${undo}` : ''}, but it uses ${r.detail}, which is left out while trying, so the try stopped there.${steps}`, 48);
+  else if (r.outcome === 'blocked' && (o.always || o.quiet)) await say(`The program was tried${r.fixed ? ` and ${fixes} fixed${undo}` : ''}, but it uses ${r.detail}, which is left out while trying, so the try stopped there.${steps}`, 48);
   else if (r.outcome === 'still failing') await say(`The program was tried and ${r.fixed ? `${fixes} fixed${undo}, but it` : 'it'} still stops:\n\n${r.detail}\n\nRun it (F5) and use Ask AI on the error.${steps}`, 48);
   else if (r.outcome === 'gave up') await say(`The program was tried and stopped with an error the AI could not fix${r.fixed ? ` (${fixes} fixed${undo})` : ''}:\n\n${r.detail ?? ''}${steps}`, 48);
   return { ...r, report };

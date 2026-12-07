@@ -148,6 +148,13 @@ interface WaitUi {
   gone: Promise<void>;
 }
 
+/** Links a caller's cancellation to an active AI operation. */
+export function onAiAbort(signal: AbortSignal | undefined, cancel: () => void): () => void {
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener('abort', cancel, { once: true });
+  return () => signal?.removeEventListener('abort', cancel);
+}
+
 /**
  * The waiting dialog of one conversation: a 1998-style animation (thinking or writing) with live numbers beside it, the step
  * list (waitSteps.ts), a label for what happens now, a back-and-forth progress bar and a box that shows the reply as it
@@ -168,12 +175,13 @@ export class WaitWindow {
   /** Wrap up of the request in flight (none between requests and while VibeBasic works). */
   private wrapUp: AbortController | null = null;
 
-  constructor(readonly doc: Document, private readonly info?: WaitInfo) {}
+  constructor(readonly doc: Document, private readonly info?: WaitInfo, private readonly signal?: AbortSignal) {}
 
   get isOpen(): boolean { return this.ui !== null; }
 
   /** One request to the server, shown in the dialog (opened now if it is not up yet). */
   async wait(model: string, start: Start, log: StreamLog, label = `Waiting for ${model}...`, hold?: Hold | null): Promise<Waited> {
+    if (this.signal?.aborted) return { kind: 'cancel' };
     const ui = this.open(log, label, hold);
     const t0 = Date.now();
     // live numbers beside the animation (waitStats.ts): phase, time, speed, tokens, budget, server and ping
@@ -193,11 +201,16 @@ export class WaitWindow {
     }
     catch (e) { request = Promise.reject(e); }
     const answered = request.then<Waited, Waited>(text => ({ kind: 'reply', text, metrics: formatMetrics(usage, Date.now() - t0) }), e => ({ kind: 'error', message: e instanceof Error ? e.message : String(e) }));
-    const res = await Promise.race([answered, ui.gone.then<Waited>(() => ({ kind: 'cancel' }))]);
-    this.wrapUp = null;
-    if (this.ui === ui) this.wrapButton(true);
-    if (res.kind === 'cancel') ctrl.abort();
-    return res;
+    const detach = onAiAbort(this.signal, () => { ctrl.abort(); this.close(); });
+    try {
+      const res = await Promise.race([answered, ui.gone.then<Waited>(() => ({ kind: 'cancel' }))]);
+      if (res.kind === 'cancel' || this.signal?.aborted) { ctrl.abort(); return { kind: 'cancel' }; }
+      return res;
+    } finally {
+      detach();
+      this.wrapUp = null;
+      if (this.ui === ui) this.wrapButton(true);
+    }
   }
 
   /**
@@ -205,14 +218,18 @@ export class WaitWindow {
    * label; Cancel aborts `signal` and answers 'cancel'.
    */
   async task<T>(label: string, work: (signal: AbortSignal, say: (text: string) => void) => Promise<T>, log: StreamLog): Promise<T | 'cancel'> {
+    if (this.signal?.aborted) return 'cancel';
     const ui = this.open(log, label);
     ui.panel.update([['Now:', 'VibeBasic is working'], ...(this.info ? [['Server:', `${hostLabel(this.info.baseUrl)} (${hostKind(this.info.baseUrl)})`] as [string, string]] : [])]);
     this.wrapButton(true);
     const stop = new AbortController();
     const done = work(stop.signal, t => { setText(ui.labelEl, t); }).then(v => ({ v }));
-    const res = await Promise.race([done, ui.gone.then(() => null)]);
-    if (res === null) { stop.abort(); return 'cancel'; }
-    return res.v;
+    const detach = onAiAbort(this.signal, () => { stop.abort(); this.close(); });
+    try {
+      const res = await Promise.race([done, ui.gone.then(() => null)]);
+      if (res === null || this.signal?.aborted) { stop.abort(); return 'cancel'; }
+      return res.v;
+    } finally { detach(); }
   }
 
   /**
@@ -326,9 +343,15 @@ export function holdDialog(doc: Document, label: string, extra: HTMLElement[] = 
   const content = h('div', { style: 'min-width:420px' }, labelEl, ...extra);
   const result = showDialog98(doc, { title: TITLE, content, buttons: [{ label: 'Cancel', value: 'cancel', cancel: true }] })
     .then((): 'cancel' | 'closed' => { wasCancelled = !closing; return wasCancelled ? 'cancel' : 'closed'; });
+  const overlay = content.closest('.dlg98-overlay');
   return {
-    result, cancelled: () => wasCancelled,
-    close: () => { if (closing) return; closing = true; content.closest('.dlg98-overlay')?.dispatchEvent(new Event('dlg98-abort')); },
+    // A Cancel click removes the overlay before the promise callback records the result.
+    result, cancelled: () => wasCancelled || (!closing && overlay?.isConnected === false),
+    close: () => {
+      if (closing || !overlay?.isConnected) return;
+      closing = true;
+      overlay.dispatchEvent(new Event('dlg98-abort'));
+    },
     say: text => { labelEl.textContent = text; },
   };
 }
@@ -674,7 +697,8 @@ async function askAboutErrorNow(ide: IdeState, backend: Backend, fix: ErrorToFix
 }
 
 /** `hold`: the dialog that covers the time until the first waiting dialog is up (it closes it). */
-export interface AiSession { ide: IdeState; backend: Backend; settings: AiSettings; doc: Document; hold?: Hold | null; request?: AskRequest;
+export interface AiSession { ide: IdeState; backend: Backend; settings: AiSettings; doc: Document; hold?: Hold | null; request?: AskRequest; signal?: AbortSignal;
+  deadlineReached?: () => boolean;
   /** The AI Wizard planned the program first (the waiting dialog's steps show it done). */
   planned?: boolean;
   /**
@@ -995,7 +1019,7 @@ async function converse<A extends { notes: string[]; problems: string[] }>(
     ping: () => pingOnce(`${settings.baseUrl.trim()}|${settings.model.trim()}`, () => backend.aiListModels(settings.baseUrl, settings.apiKey)) };
   const log = new StreamLog();
   /** One waiting dialog for all the rounds of an answer, with its steps; it closes before the preview and other dialogs. */
-  const win = s.window = new WaitWindow(doc, waitInfo);
+  const win = s.window = new WaitWindow(doc, waitInfo, s.signal);
   const server = `${settings.baseUrl.trim()}|${settings.model.trim()}`;
   const secret = settings.apiKey;
   /** The log entry of the request that gave the latest reply (marked "not understood" when it was). */
@@ -1026,6 +1050,7 @@ async function converse<A extends { notes: string[]; problems: string[] }>(
 
   /** One request to the server, logged. `partial` gets the answer text that streamed in, also when the request fails. */
   const attempt = async (messages: ChatMessage[], level: string | undefined, x: AiChatOptions, mode: AiLogMode, partial: { content: string; reasoning?: string }): Promise<string> => {
+    if (s.deadlineReached?.() || x.signal?.aborted) throw new Error('cancelled');
     const requestId = newAiRequestId();
     let response: AiResponseMetadata = {};
     const entry = addAiLogEntry({
@@ -1460,7 +1485,7 @@ async function converse<A extends { notes: string[]; problems: string[] }>(
   let next: Round<A> = await round(first, false, co.mode, co.question);
   if (co.auto) {
     const auto = co.auto;
-    if (ide.project !== project || next.kind === 'cancel') { auto.outcome = 'cancel'; return false; }
+    if (s.deadlineReached?.() || s.signal?.aborted || ide.project !== project || next.kind === 'cancel') { auto.outcome = 'cancel'; return false; }
     if (next.kind === 'error') { auto.outcome = 'error'; auto.message = next.message; return false; }
     if (next.kind !== 'done' || !next.result || next.answer) { auto.outcome = 'not understood'; if (next.kind === 'done') auto.reply = next.reply; return false; }
     await apply(next.result, next.reply);

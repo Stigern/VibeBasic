@@ -1,7 +1,9 @@
 // Review 08 final #4: the compile errors lang-08 raises when a call runs are found before the program starts, as in VB6.
 import { expect, test } from 'vitest';
+import { compileProblems, type CheckModule } from '../../src/lang/compileCheck';
 import { Program } from '../../src/lang/interp/program';
 import { VBSyntaxError } from '../../src/lang/errors';
+import { parseModule } from '../../src/lang/parser';
 import { TestHost } from './testHost';
 
 /** The compile error `new Program` throws ("Module1:3 ByRef argument type mismatch"), or null when it starts. */
@@ -50,4 +52,21 @@ test('a parenthesised array or record, New of a record or a class, LSet of a rec
   expect(compile(sub('  Dim a As P, b As P\n  LSet a = b', rec))).toMatch(/Not supported in VibeBasic: LSet of a user-defined type/);
   expect(compile(sub('', 'Private c As New Thing'))).toMatch(/Module1:1 User-defined type not defined/);
   expect(compile(sub('  Dim c As New Collection, s As String * 4\n  Set c = New Collection\n  LSet s = "ab"'))).toBeNull();
+});
+
+test('type resolution prefers the local module, then standard modules in order, then other modules', () => {
+  const module = (name: string, kind: CheckModule['kind'], source: string): CheckModule => ({ name, kind, ast: parseModule(source, name) });
+  const record = 'Private Type ItemType\n  Value As Long\nEnd Type\n';
+  const enumeration = 'Private Enum ItemType\n  FirstItem\nEnd Enum\n';
+  const main = 'Private Sub Bump(n As Long)\nEnd Sub\nPrivate Sub Sample()\n  Dim x As ItemType\n  Bump x\nEnd Sub';
+  const consumer = module('Consumer', 'module', main);
+  const local = module('Consumer', 'module', record + main);
+  const first = module('FirstModule', 'module', enumeration);
+  const second = module('SecondModule', 'module', record);
+  const classModule = module('OtherClass', 'class', record);
+  const mismatch = [expect.objectContaining({ module: 'Consumer', message: 'ByRef argument type mismatch' })];
+  expect(compileProblems([classModule, consumer, first, second])).toEqual([]);
+  expect(compileProblems([classModule, local, first, second])).toEqual(mismatch);
+  expect(compileProblems([classModule, consumer, second, first])).toEqual(mismatch);
+  expect(compileProblems([classModule, consumer])).toEqual(mismatch);
 });

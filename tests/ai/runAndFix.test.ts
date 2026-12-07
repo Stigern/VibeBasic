@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, test, vi } from 'vitest';
-import { type Trial, runAndFix, runTestAndFix, sandboxPath, tryProgram } from '../../src/ai/runAndFix';
+import { type Trial, runAndFix, runAndFixAndReport, runTestAndFix, sandboxPath, tryProgram } from '../../src/ai/runAndFix';
 import { platform, setPlatform } from '../../src/platform';
 import { loadAiSettings } from '../../src/ai/settings';
 import type { Backend } from '../../src/backend/backend';
+import { BrowserBackend } from '../../src/backend/browserBackend';
 import { IdeState } from '../../src/ide/ideState';
 import { newControl, newForm, newProject } from '../../src/model/controls';
 
@@ -72,6 +73,18 @@ test('Cancel while the program is tried stops at once and changes nothing', asyn
   expect(backend.aiChat).not.toHaveBeenCalled();
   expect(p.forms[0].code).toBe(broken);
   expect(ide.stack.canUndo).toBe(false);
+});
+
+test('a quiet Wizard trial reports the operation that stopped the test', async () => {
+  const { ide } = setup();
+  const backend = new BrowserBackend();
+  const form = ide.project.forms[0];
+  form.controls.push(newControl(form, 'Data', { left: 0, top: 0 }, null));
+  form.code = 'Private Sub Form_Load()\n Data1.DatabaseName = "example.db"\n Data1.RecordSource = "Items"\n Data1.Refresh\nEnd Sub';
+  const result = await runAndFixAndReport(ide, backend, await loadAiSettings(backend), document, { quiet: true });
+  expect(result.outcome).toBe('blocked');
+  expect(result.report).toContain('the try stopped there');
+  expect(result.report).toContain('A database');
 });
 
 test('tryProgram: MsgBox answered, files in a scratch area, Chr(271) after "12" in the box and a click is found with its values', async () => {

@@ -32,7 +32,7 @@ import {
   forEachSource, hostArgs, memberGet, methodArgs, objectFactory, shownArgs, textBinary, variableOf, withObject,
 } from './eval';
 import { compareResult, plain, truthy } from './operators';
-import { shown, type StaticType } from './staticTypes';
+import { isNumericType, shown, type StaticType } from './staticTypes';
 import { BuiltinRef, EnumRef, MemberRef, ModuleRef } from './scope';
 import type { VBObject } from '../host';
 
@@ -1231,15 +1231,21 @@ function* execForEach(f: Frame, s: ForEachStmt): Gen<Completion> {
 function* forEachItems(f: Frame, s: ForEachStmt, v: Variable, source: VBValue, coll: VBValue[]): Gen<Completion> {
   // the elements of a Single array in a Variant: their 7 shown digits (see staticTypes.ts `shown`)
   if (source instanceof VBArray && source.elemType === 'Single' && v.type !== 'Single') coll = coll.map(x => (maybeSingle(x) ? single7(x) : x));
-  // a ParamArray's items keep the number subtype the caller's code gave them (VBArray.noteSub)
-  const subs = source instanceof VBArray && source.bounds.length === 1 && v.type === 'Variant' && !v.opts.isArray ? source : null;
+  const array = source instanceof VBArray && v.type === 'Variant' && !v.opts.isArray ? source : null;
+  const elementType = array && isNumericType(array.elemType) ? array.elemType : undefined;
+  const subs = array?.bounds.length === 1 ? array : null;
   for (const [k, item] of coll.entries()) {
     // the element assignment belongs to the For Each statement; a failure is retried on its own
     for (;;) {
       f.line = s.line;
       try {
         v.set(item);
-        if (subs) { v.sub = subs.subAt([subs.bounds[0][0] + k]) as StaticType | undefined; v.subOf = v.value; }
+        if (array) {
+          // Variant arrays can also carry the subtype of each item (e.g. ParamArray).
+          const subtype = subs?.subAt([subs.bounds[0][0] + k]) as StaticType | undefined;
+          v.sub = subtype ?? elementType;
+          v.subOf = v.value;
+        }
         break;
       } catch (e) {
         const r = yield* handleError(f, e);

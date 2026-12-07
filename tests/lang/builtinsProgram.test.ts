@@ -12,6 +12,36 @@ async function run(body: string, opts: { locale?: string; appTitle?: string; set
   return host.lines();
 }
 
+test('DateSerial normalizes dates within range and rejects results outside years 100 through 9999', async () => {
+  expect(await run(`Debug.Print Year(DateSerial(100, 1, 1)); Year(DateSerial(9999, 13, 0))
+On Error Resume Next
+Debug.Print DateSerial(100, 1, 0)
+Debug.Print Err.Number
+Err.Clear
+Debug.Print DateSerial(9999, 12, 32)
+Debug.Print Err.Number`)).toEqual([' 100  9999 ', ' 5 ', ' 5 ']);
+});
+
+test('Array preserves explicit numeric Variant subtypes', async () => {
+  expect(await run(`Dim v As Variant, n As Variant
+n = CByte(1)
+v = Array(CLng(1), CDbl(1), CSng(1.2), n)
+Debug.Print TypeName(v(0)); " "; TypeName(v(1)); " "; TypeName(v(2)); " "; TypeName(v(3))`))
+    .toEqual(['Long Double Single Byte']);
+});
+
+test('For Each preserves numeric element subtypes when iterating typed arrays', async () => {
+  expect(await run(`Dim item As Variant, longs(0) As Long, singles(0 To 0, 0 To 0) As Single
+longs(0) = 1
+singles(0, 0) = 1.2
+For Each item In longs
+  Debug.Print TypeName(item); item
+Next
+For Each item In singles
+  Debug.Print TypeName(item); item
+Next`)).toEqual(['Long 1 ', 'Single 1.2 ']);
+});
+
 
 test('date functions follow the OLE time of day before the epoch', async () => {
   expect(await run(`Dim d As Date

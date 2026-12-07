@@ -227,22 +227,25 @@ export function hashText(s: string): number {
   return (h >>> 0) & 0x7fffffff;
 }
 
+/** The same preset and settings are used when validating, editing and playing a recipe. */
+function recipeParts(src: string): { presetWord: string; rest: string; shorthand?: string } {
+  const colon = src.indexOf(':');
+  if (colon >= 0) return { presetWord: src.slice(0, colon).trim().toLowerCase(), rest: src.slice(colon + 1) };
+  // "powerdown,length=0.4": a comma where the colon goes (live qwen); read as "powerdown:length=0.4", with a warning
+  const comma = /^([^,;=\s]+)\s*[,;]\s*(?=[a-z][\w\s-]*=)/i.exec(src);
+  if (comma && PRESETS[presetOf(comma[1].toLowerCase())]) {
+    return { presetWord: comma[1].toLowerCase(), rest: src.slice(comma[0].length), shorthand: comma[1] };
+  }
+  return { presetWord: src.toLowerCase(), rest: '' };
+}
+
 /** Reads a recipe ("coin", "laser:pitch=1.4,length=0.3", "tone:freq=440,wave=sine"). Never throws. */
 export function parseRecipe(text: string): ParsedRecipe {
   const errors: string[] = [], warnings: string[] = [];
   const src = String(text ?? '').trim();
   if (!src) return { spec: null, errors: ['The sound recipe is empty. Start with a preset, such as "coin".'], warnings };
-  let colon = src.indexOf(':');
-  let presetWord = (colon < 0 ? src : src.slice(0, colon)).trim().toLowerCase();
-  let rest = colon < 0 ? '' : src.slice(colon + 1);
-  // "powerdown,length=0.4": a comma where the colon goes (live qwen); read as "powerdown:length=0.4", with a warning
-  const comma = colon < 0 ? /^([^,;=\s]+)\s*[,;]\s*(?=[a-z][\w\s-]*=)/i.exec(src) : null;
-  if (comma && PRESETS[presetOf(comma[1].toLowerCase())]) {
-    colon = comma[1].length;
-    presetWord = comma[1].toLowerCase();
-    rest = src.slice(comma[0].length);
-    warnings.push(`A colon goes after the preset: "${comma[1]}:${rest}" (read as that).`);
-  }
+  const { presetWord, rest, shorthand } = recipeParts(src);
+  if (shorthand) warnings.push(`A colon goes after the preset: "${shorthand}:${rest}" (read as that).`);
   const preset = PRESETS[presetOf(presetWord)];
   if (!preset) {
     const near = closestPreset(presetWord);
@@ -296,7 +299,7 @@ export function parseRecipe(text: string): ParsedRecipe {
     warnings.push(`The sound would be longer than ${MAX_TOTAL_SECONDS} seconds; repeat=${r} was used.`);
     spec.repeat = r;
   }
-  if (!seedSet) spec.seed = hashText((comma ? `${presetWord}:${rest}` : src).toLowerCase().replace(/\s/g, ''));
+  if (!seedSet) spec.seed = hashText((shorthand ? `${presetWord}:${rest}` : src).toLowerCase().replace(/\s/g, ''));
   return { spec, errors, warnings };
 }
 
@@ -318,7 +321,7 @@ export function presetSpec(preset: string): SoundSpec {
 
 /** The preset a recipe starts with ('' when it has none that is known). */
 export const recipePreset = (text: string): string => {
-  return presetOf(String(text ?? '').split(':')[0]);
+  return presetOf(recipeParts(String(text ?? '').trim()).presetWord);
 };
 
 /** A number written short: at most 3 significant digits, no trailing zeros. */

@@ -52,6 +52,26 @@ describe('messageBox98 buttons', () => {
   });
 });
 
+test('Tab and Shift+Tab skip controls inside hidden dialog panels', async () => {
+  const before = h('input', { 'data-autofocus': '' });
+  const after = h('input', {});
+  const p = showDialog98(document, {
+    title: 'Hidden controls',
+    content: h('div', {}, before, h('div', { hidden: true }, h('input', {})),
+      h('div', { style: 'display:none' }, h('input', {})), after),
+    buttons: [{ label: 'Cancel', value: 'cancel', cancel: true }],
+  });
+  key('Tab', before);
+  const forward = document.activeElement;
+  after.focus();
+  after.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+  const backward = document.activeElement;
+  btns()[0].click();
+  await p;
+  expect(forward).toBe(after);
+  expect(backward).toBe(before);
+});
+
 describe('messageBox98 look', () => {
   test('title, prompt, modal overlay', async () => {
     const p = messageBox98(document, { prompt: 'Line1\r\nLine2\nLine3', title: 'My title', buttons: 0 });

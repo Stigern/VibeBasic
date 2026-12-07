@@ -159,6 +159,25 @@ describe('mountFormWindow', () => {
     expect(sent).toEqual([{ t: 'event', id: no.id, event: 'Click', args: [] }]);
   });
 
+  test.each([
+    { kind: 'hidden frame', type: 'Frame', props: { Visible: false } },
+    { kind: 'disabled frame', type: 'Frame', props: { Enabled: false } },
+    { kind: 'inactive tab', type: 'SSTab', props: { Tab: 0 } },
+  ] as const)('enter and escape skip the button in the $kind and use the next one', ({ type, props }) => {
+    const frame = mk(type);
+    Object.assign(frame.props, props);
+    const unavailable = mk('CommandButton', { Default: true, Cancel: true }, { parentId: frame.id, tab: 1 });
+    const fallback = mk('CommandButton', { Default: true, Cancel: true });
+    const text = mk('TextBox');
+    const get = mount([frame, unavailable, fallback, text], { [unavailable.id]: ['Click'], [fallback.id]: ['Click'] });
+    key(inputOf(get(text)), 'keydown', 'Enter', 13);
+    key(inputOf(get(text)), 'keydown', 'Escape', 27);
+    expect(sent.filter(m => m.t === 'event')).toEqual([
+      { t: 'event', id: fallback.id, event: 'Click', args: [] },
+      { t: 'event', id: fallback.id, event: 'Click', args: [] },
+    ]);
+  });
+
   test('mouse coords in twips', () => {
     const b = mk('CommandButton');
     const get = mount([b], { [b.id]: ['MouseDown'] });

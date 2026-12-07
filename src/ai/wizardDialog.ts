@@ -135,8 +135,8 @@ export function wizardPrompt(c: WizardChoices): string {
   return `Build this program on the form, with its controls and all of its code: ${c.description.trim()}\n\nAlso:\n${lines.map(l => `- ${l}`).join('\n')}`;
 }
 
-/** The choices made last time (this session); the defaults at first. */
-let last: WizardChoices | null = null;
+/** The last draft and which suggested options the user changed by hand, kept for this session. */
+let last: { choices: WizardChoices; manual: ReadonlySet<string> } | null = null;
 let radioSeq = 0;
 
 /**
@@ -145,7 +145,8 @@ let radioSeq = 0;
  */
 export async function wizardDialog(doc: Document, o: { copy?: (text: string) => Promise<void>; onRunAndFix?: (on: boolean) => void;
   onEffort?: (level: EffortLevel) => void; onPolish?: (rounds: number, minutes: number, plan: PolishPlan) => void } = {}): Promise<string | null> {
-  const c: WizardChoices = { ...(last ?? defaultChoices()) };
+  const c = last?.choices ?? defaultChoices();
+  const manual = new Set(last?.manual);
   const checked = new Set(c.checked);
 
   const select = (items: readonly { id: string; label: string }[], value: string) => {
@@ -185,15 +186,10 @@ export async function wizardDialog(doc: Document, o: { copy?: (text: string) => 
   // a game gets sound effects, a 2D game pixel-art sprites and a 3D game 3D models, unless the user has chosen otherwise (the box
   // was ticked or unticked by hand)
   const fits: Record<string, (text: string) => boolean> = { sound: soundsLikeGame, sprites: t => soundsLikeGame(t) && !asks3dGame(t), models: asks3dGame };
-  for (const [id, fit] of Object.entries(fits)) {
-    const box1 = checks.find(x => x.w.id === id)!.c;
-    let chosen = last !== null;
-    box1.input.addEventListener('change', () => { chosen = true; });
-    box.addEventListener('input', () => {
-      if (chosen || box1.input.checked || !fit(box.value)) return;
-      box1.input.checked = true;
-      update();
-    });
+  for (const { w, c: ch } of checks) if (fits[w.id]) {
+    const keepChoice = () => { manual.add(w.id); };
+    ch.input.addEventListener('input', keepChoice);
+    ch.input.addEventListener('change', keepChoice);
   }
 
   // how much
@@ -244,6 +240,7 @@ export async function wizardDialog(doc: Document, o: { copy?: (text: string) => 
     polishRounds: Number(polish.value) || 0, polishMinutes: Number(polishMinutes.value) || 0, polishPlan: polishPlan.value as PolishPlan,
   });
   const update = () => {
+    for (const { w, c: ch } of checks) if (fits[w.id] && !manual.has(w.id)) ch.input.checked = fits[w.id](box.value);
     const r = read();
     effortNote.textContent = EFFORT_HINTS[r.effort];
     tryIt.el.title = tryTitle(r.effort);
@@ -273,9 +270,10 @@ export async function wizardDialog(doc: Document, o: { copy?: (text: string) => 
       title: 'AI Wizard', content,
       buttons: [{ label: 'Create', value: 'ok', default: true }, { label: 'Cancel', value: 'cancel', cancel: true }],
     });
-    last = read();
+    const choices = read();
+    last = { choices, manual };
     if (v !== 'ok') return null;
-    if (last.description.trim()) { o.onRunAndFix?.(last.runAndFix); o.onEffort?.(last.effort); o.onPolish?.(last.polishRounds, last.polishMinutes, last.polishPlan); return wizardPrompt(last); }
+    if (choices.description.trim()) { o.onRunAndFix?.(choices.runAndFix); o.onEffort?.(choices.effort); o.onPolish?.(choices.polishRounds, choices.polishMinutes, choices.polishPlan); return wizardPrompt(choices); }
     await messageBox98(doc, { prompt: 'Describe the program first: what it is for and what the user does with it.', title: 'AI Wizard', buttons: 48 });
   }
 }

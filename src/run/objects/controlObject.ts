@@ -1014,7 +1014,6 @@ export class ControlObject implements VBObject, DataConsumer {
       if (args.length) throw new VBRuntimeError(450);
       const free = value instanceof RecordsetObject && !(value.owner instanceof DataControl) ? value : null;
       if (free) { this.props.DataSource = ''; this.rich.bindRecordset(free); return; }
-      this.rich.bindRecordset(null);
     }
     if (this.chart && this.chartSet(pd, args, value)) return;
     if (pd.name === 'SelectedItem') {
@@ -1395,7 +1394,9 @@ export class ControlObject implements VBObject, DataConsumer {
     if (this.def.type === 'Timer' && (name === 'Enabled' || name === 'Interval')) this.ctx.timerChanged(this);
     const changed = name === 'SelText' ? 'Text' : name;
     if (!this.filling && changed === this.dirtyProp() && this.props[changed] !== old) this.props.DataChanged = true;
-    if (DATA_REFS.has(name) || (name === 'DataField' && v !== old)) this.rebind();
+    if (name === 'DataSource' && this.rich instanceof DataGridControl) this.rich.bindRecordset(null);
+    else if (name === 'RowSource' && this.rich instanceof DataListControl) this.rich.refill();
+    else if (DATA_REFS.has(name) || (name === 'DataField' && v !== old)) this.rebind();
     this.ctx.propChanged?.(this, changed, old);
   }
 

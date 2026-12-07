@@ -35,6 +35,7 @@ import type { IdeState } from './ideState';
 import './spriteDesigner.css';
 
 export const DEFAULT_LOOK = 'sprite:hero';
+const escapeLook = (look: string): string => look.replace(/"/g, '""');
 const GROUPS: [Group, string][] = [['character', 'Characters'], ['vehicle', 'Vehicles'], ['item', 'Items'], ['scenery', 'Scenery'], ['effect', 'Effects']];
 const VARIANT_COUNT = 16;
 
@@ -103,6 +104,8 @@ export interface SpriteDesignerOptions {
   look?: string;
   /** The OK button's label ("Insert", "Replace", "Copy"). */
   okLabel?: string;
+  /** The Project Explorer has nowhere to return an inline look, so an unsaved name needs an explicit save. */
+  projectOnly?: boolean;
   /** The project's named sprites (sprite/library.ts): the list to open one from, and the names a new one must not take. */
   sprites?: () => Readonly<Record<string, string>>;
   /** A named sprite to edit ("@player" at the cursor, a row of the Project Explorer): its look is the start, unless `look` is given. */
@@ -446,7 +449,7 @@ export async function editSprite(doc: Document, o: SpriteDesignerOptions): Promi
   lookText.addEventListener('input', () => setLook(lookText.value, true));
   animSel.addEventListener('change', () => { anim = animSel.value; frameTick = 0; paintPreview(); });
   bgSel.addEventListener('change', paintPreview);
-  copy.addEventListener('click', () => { void o.backend.clipboardSetText(`"${look}"`).then(() => { message.textContent = 'Copied. Paste it as the look of AddSprite.'; }, () => {}); });
+  copy.addEventListener('click', () => { void o.backend.clipboardSetText(`"${escapeLook(look)}"`).then(() => { message.textContent = 'Copied. Paste it as the look of AddSprite.'; }, () => {}); });
   exportPng.addEventListener('click', () => { void (async () => {
     const sheet = sheetOf(look);
     if (!sheet) return;
@@ -468,6 +471,7 @@ export async function editSprite(doc: Document, o: SpriteDesignerOptions): Promi
   const askAiBtn = h('button', { type: 'button', title: 'Save it, close the designer and open Ask AI about this sprite' }, 'Use in Ask AI...');
   const nameNote = h('div', { class: 'spd98-name-note', role: 'status' });
   let askAiName: string | null = null;
+  const hasSavedName = () => editing !== undefined && nameBox.value.trim().toLowerCase() === editing.toLowerCase();
   const fillSaved = () => {
     const list = Object.keys(projectSprites()).sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'base' }));
     savedSel.replaceChildren(h('option', { value: '' }, list.length ? '(new sprite)' : '(none saved yet)'), ...list.map(n => h('option', { value: n }, `@${n}`)));
@@ -476,7 +480,7 @@ export async function editSprite(doc: Document, o: SpriteDesignerOptions): Promi
   const showName = () => {
     const name = nameBox.value.trim();
     nameNote.classList.remove('spd98-error');
-    nameNote.textContent = editing !== undefined && name.toLowerCase() === editing.toLowerCase()
+    nameNote.textContent = hasSavedName()
       ? `Editing @${editing}: OK saves it; code uses "@${editing}" as the look.`
       : name ? `Save to project keeps it as @${name}.` : 'Name the sprite to keep it in the project and use it as "@name" in code and in Ask AI.';
   };
@@ -612,13 +616,22 @@ export async function editSprite(doc: Document, o: SpriteDesignerOptions): Promi
         h('div', { class: 'spd98-row' }, h('label', { title: 'How the game is seen' }, 'View: ', viewSel), h('label', { title: 'How hard the AI works on the design' }, 'Effort: ', effortSel)),
         askNote, aiStatus, live, ideas)));
 
+  const canClose = () => {
+    if (!parseSprite(look).spec) { lookText.focus(); return false; }
+    if (!o.projectOnly || hasSavedName()) return true;
+    nameNote.textContent = editing === undefined ? 'Name the sprite and click Save to project before clicking OK.'
+      : `Click Save to project to rename this sprite, or restore the name ${editing} and click OK.`;
+    nameNote.classList.add('spd98-error');
+    nameBox.focus();
+    return false;
+  };
   try {
     const r = await showDialog98(doc, { title: 'Sprite Designer', content, placeKey: 'spriteDesigner', buttons: [
-      { label: o.okLabel ?? 'OK', value: 'ok', default: true }, { label: 'Cancel', value: 'cancel', cancel: true }] });
+      { label: o.okLabel ?? 'OK', value: 'ok', default: true, canClose }, { label: 'Cancel', value: 'cancel', cancel: true }] });
     if (askAiName !== null) { o.askAi?.(askAiName); return null; }
-    if (r !== 'ok' || !parseSprite(look).spec) return null;
+    if (r !== 'ok') return null;
     // a named sprite open: OK keeps the look in it, and the code gets its name
-    if (o.save && editing !== undefined && nameBox.value.trim().toLowerCase() === editing.toLowerCase()) {
+    if (o.save && editing !== undefined && hasSavedName()) {
       if (projectSprites()[editing] !== look) o.save(editing, look);
       return `@${editing}`;
     }
@@ -652,7 +665,7 @@ export async function spriteDesignerAction(state: IdeState, backend: Backend, do
     ...projectSpriteOptions(state, o),
   });
   if (look === null) return;
-  const quoted = look.replace(/"/g, '""');
+  const quoted = escapeLook(look);
   if (cw && at !== null && state.mode === 'design') {
     if (str) cw.applyChange(str.from, str.to, quoted); else cw.applyChange(at, at, `"${quoted}"`);
   } else await backend.clipboardSetText(`"${quoted}"`).catch(() => {});
@@ -670,7 +683,7 @@ function projectSpriteOptions(state: IdeState, o: { askAi?: (name: string) => vo
 /** Project Explorer: opens a project sprite in the designer; OK saves it (the designer does), Use in Ask AI... too. */
 export async function editProjectSprite(state: IdeState, backend: Backend, doc: Document, name: string, o: { askAi?: (name: string) => void } = {}): Promise<void> {
   if (state.mode !== 'design' || namedLook(state.project.sprites, name) === undefined) return;
-  await editSprite(doc, { backend, name, okLabel: 'OK', ...projectSpriteOptions(state, o) });
+  await editSprite(doc, { backend, name, projectOnly: true, ...projectSpriteOptions(state, o) });
 }
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -93,6 +93,23 @@ class Sprite {
 /** A sprite that runs into a Solid one this little higher than its feet steps up onto it (px). */
 const SOLID_STEP_PX = 8;
 
+interface SolidHit { wall: Sprite; at: number; axis: 'x' | 'y'; edge: number; top: number }
+
+/** First entry into a solid's box expanded by the moving sprite's half size. Starting overlaps use penetration recovery. */
+function sweptSolid(s: Sprite, wall: Sprite, x: number, y: number, dx: number, dy: number): SolidHit | null {
+  const hw = (s.dw + wall.dw) / 2, hh = (s.dh + wall.dh) / 2;
+  const left = wall.x - hw, right = wall.x + hw, top = wall.y - hh, bottom = wall.y + hh;
+  if (!(left < right && top < bottom)) return null;
+  if ((dx === 0 && !(x > left && x < right)) || (dy === 0 && !(y > top && y < bottom))) return null;
+  const edgeX = dx > 0 ? left : right, edgeY = dy > 0 ? top : bottom;
+  const enterX = dx === 0 ? -Infinity : (edgeX - x) / dx, enterY = dy === 0 ? -Infinity : (edgeY - y) / dy;
+  const exitX = dx === 0 ? Infinity : ((dx > 0 ? right : left) - x) / dx;
+  const exitY = dy === 0 ? Infinity : ((dy > 0 ? bottom : top) - y) / dy;
+  const at = Math.max(enterX, enterY);
+  if (!(at >= 0 && at < 1 && at < Math.min(exitX, exitY))) return null;
+  return enterX > enterY ? { wall, at, axis: 'x', edge: edgeX, top } : { wall, at, axis: 'y', edge: edgeY, top };
+}
+
 export const SPRITE_PROPS = new Set(['name', 'tag', 'value', 'x', 'y', 'vx', 'vy', 'ax', 'ay', 'speed', 'direction', 'angle', 'spin', 'scale', 'alpha', 'visible',
   'flipx', 'flipy', 'fixed', 'layer', 'width', 'height', 'left', 'top', 'right', 'bottom', 'color', 'text', 'size', 'frame', 'framecount', 'removed', 'moving',
   'solid', 'onground']);
@@ -310,7 +327,9 @@ function collisionBounds(s: Sprite, order: number) {
 
 type CollisionBounds = ReturnType<typeof collisionBounds>;
 
-function collisionProjection(bounds: readonly CollisionBounds[], start: 'left' | 'top', end: 'right' | 'bottom') {
+export function collisionProjection<Start extends string, End extends string, B extends Record<Start | End, number>>(
+  bounds: readonly B[], start: Start, end: End,
+) {
   const list = bounds.slice().sort((a, b) => a[start] - b[start]);
   const ends = list.map(b => b[end]).sort((a, b) => a - b);
   let ended = 0, pairs = 0;
@@ -467,16 +486,20 @@ export class GameControl implements RichControl {
 
   /** Moves every sprite by dt seconds; returns the sprites that reached their MoveTo target. */
   step(dt: number): Sprite[] {
-    const arrived: Sprite[] = [], done: Sprite[] = [];
+    const candidates: Sprite[] = [], done: Sprite[] = [];
+    const walls = this.sprites.filter(s => s.solid && s.visible && !s.fixed);
+    const origins = new Map<Sprite, [number, number]>();
     for (const s of this.sprites) {
+      const { x, y } = s;
       if (s.target) {
         const dx = s.target.x - s.x, dy = s.target.y - s.y, d = Math.hypot(dx, dy), go = s.target.speed * dt;
-        if (d <= go || d === 0) { s.x = s.target.x; s.y = s.target.y; s.vx = 0; s.vy = 0; s.target = null; arrived.push(s); }
+        if (d <= go || d === 0) { s.x = s.target.x; s.y = s.target.y; s.vx = 0; s.vy = 0; candidates.push(s); }
         else { s.vx = dx / d * s.target.speed; s.vy = dy / d * s.target.speed; s.x += s.vx * dt; s.y += s.vy * dt; }
       } else {
         s.vx += s.ax * dt; s.vy += s.ay * dt;
         s.x += s.vx * dt; s.y += s.vy * dt;
       }
+      if (walls.length && !s.solid && s.visible && !s.fixed && (s.x !== x || s.y !== y)) origins.set(s, [x, y]);
       if (s.spin) s.angle = norm(s.angle + s.spin * dt);
       if (s.anim) {
         const a = s.anim;
@@ -487,25 +510,60 @@ export class GameControl implements RichControl {
       }
     }
     for (const s of done) this.removeSprite(s);
-    this.blocked = this.solids();
-    return arrived;
+    this.blocked = this.solids(walls.filter(w => !w.removed), origins);
+    return candidates.filter(s => {
+      if (s.removed || s.x !== s.target!.x || s.y !== s.target!.y) return false;
+      s.target = null;
+      return true;
+    });
   }
 
   /** Sprites a Solid one pushed out this step (the solid one and the other): they touch, so Collision counts them. */
   private blocked: [Sprite, Sprite][] = [];
 
+  /** Stop at the earliest face crossed by the movement, then test the remainder along that face. */
+  private sweepSolids(s: Sprite, [x, y]: [number, number], walls: Sprite[], pairs: [Sprite, Sprite][]): void {
+    // Each face hit stops one axis or steps onto a new obstacle. Bound the work even for degenerate geometry.
+    for (let sweeps = 0; sweeps < walls.length + 2; sweeps++) {
+      const dx = s.x - x, dy = s.y - y;
+      if ((dx === 0 && dy === 0) || !Number.isFinite(dx) || !Number.isFinite(dy)) break;
+      let first: SolidHit | null = null;
+      for (const wall of walls) {
+        const hit = sweptSolid(s, wall, x, y, dx, dy);
+        if (hit && (first === null || hit.at < first.at)) first = hit;
+      }
+      if (!first) break;
+      const { wall, at, axis, edge, top } = first;
+      x += dx * at;
+      y += dy * at;
+      if (axis === 'y') {
+        y = s.y = edge;
+        s.vy = 0;
+      } else if (y < wall.y && y - top <= SOLID_STEP_PX) {
+        x = edge;
+        y = top;
+        s.y = Math.min(s.y, top);
+        if (s.vy > 0) s.vy = 0;
+      } else {
+        x = s.x = edge;
+        s.vx = 0;
+      }
+      pairs.push(wall.id < s.id ? [wall, s] : [s, wall]);
+    }
+  }
+
   /**
-   * Pushes every moving sprite out of the Solid sprites it went into, along the shortest way (as boxes; rotation is ignored), and
-   * stops its speed that way. Landing on top wins when it is a small step, and a sprite pushed up rests there (OnGround). The y axis
-   * points down, so "up" is a smaller Y. Fixed sprites (screen positions) neither block nor are blocked.
+   * Stops sprites at solid boxes crossed during movement and resolves overlaps already present at the start. The y axis points
+   * down, so "up" is a smaller Y. Fixed sprites (screen positions) neither block nor are blocked.
    */
-  private solids(): [Sprite, Sprite][] {
-    const walls = this.sprites.filter(s => s.solid && s.visible && !s.fixed);
+  private solids(walls: Sprite[], origins: ReadonlyMap<Sprite, [number, number]>): [Sprite, Sprite][] {
     for (const s of this.sprites) s.onGround = false;
     if (!walls.length) return [];
     const pairs: [Sprite, Sprite][] = [];
     for (const s of this.sprites) {
       if (s.solid || !s.visible || s.fixed || s.removed) continue;
+      const origin = origins.get(s);
+      if (origin) this.sweepSolids(s, origin, walls, pairs);
       for (const w of walls) {
         const px = (s.dw + w.dw) / 2 - Math.abs(s.x - w.x), py = (s.dh + w.dh) / 2 - Math.abs(s.y - w.y);
         if (px > 0 && py <= 0 && py > -1 && s.y < w.y) s.onGround = true;   // standing on it

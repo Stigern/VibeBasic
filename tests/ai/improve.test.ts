@@ -1,16 +1,20 @@
 // @vitest-environment jsdom
 // AI > Improve the Program: the plan and its reviews, the suite of test cases that grows, forks with the best kept, the game
 // check, snapshots, the time limit, and rounds undone when what fails stays.
-import { afterEach, expect, test } from 'vitest';
+import { afterEach, expect, test, vi } from 'vitest';
+import { holdDialog } from '../../src/ai/askDialog';
 import {
   FULL_HISTORY, REVIEW_EVERY, STUCK_AFTER, gameProblem, historyText, improveDialog, improveLoop, improvePrompt, improveSummary,
-  parseImprovePlan, rank, reportHtml, runFolder, type Candidate, type ImproveChoices, type ImproveSteps, type PlanItem, type RoundNote,
+  parseImprovePlan, rank, reportHtml, runFolder, runImprove, type Candidate, type ImproveChoices, type ImproveSteps, type PlanItem, type RoundNote,
 } from '../../src/ai/improve';
 import type { RunAndFixResult } from '../../src/ai/runAndFix';
+import { defaultAiSettings } from '../../src/ai/settings';
 import type { PlanTest } from '../../src/ai/wizardPlan';
+import { BrowserBackend } from '../../src/backend/browserBackend';
 import { IdeState } from '../../src/ide/ideState';
-import { newProject } from '../../src/model/controls';
 import { setCodeCmd } from '../../src/model/commands';
+import { newProject } from '../../src/model/controls';
+import { parseProject } from '../../src/model/serialize';
 
 afterEach(() => { document.body.innerHTML = ''; });
 
@@ -121,6 +125,101 @@ test('forks: every attempt is tried on a copy and the best that passes is applie
   expect(b.form.code).toBe("' start\n' idea 2");
 });
 
+const proposalReply = (caption: string) => JSON.stringify({ ops: [{ op: 'form', props: { Caption: caption } }] });
+
+function setupJudging(o: Partial<ImproveChoices> = {}) {
+  const { ide, form, c } = setup({ rounds: 1, forks: 2, effort: 'quick', tryAfter: false, ...o });
+  const backend = new BrowserBackend();
+  const settings = { ...defaultAiSettings(), model: 'fake-model', vision: false as const, formPicture: 'off' as const };
+  const chat = vi.spyOn(backend, 'aiChat')
+    .mockResolvedValueOnce(proposalReply('First attempt'))
+    .mockResolvedValueOnce(proposalReply('Second attempt'));
+  return { ide, form, backend, chat, run: () => runImprove(ide, backend, settings, document, c, { quiet: true }) };
+}
+
+test('Cancel during judging keeps the earlier round without applying or saving the current round', async () => {
+  const { ide, form, backend, chat, run } = setupJudging({ rounds: 2, snapshots: true });
+  ide.filePath = '/projects/Judging.vbb';
+  chat.mockResolvedValueOnce('BEST: 2')
+    .mockResolvedValueOnce(proposalReply('Current first'))
+    .mockResolvedValueOnce(proposalReply('Current second'))
+    .mockImplementationOnce(() => new Promise(() => {}));
+  try {
+    const result = run();
+    await vi.waitFor(() => expect(chat).toHaveBeenCalledTimes(6));
+    const judgeDialog = [...document.querySelectorAll('.dlg98')].find(el => el.textContent?.includes('Comparing 2 attempts'))!;
+    const cancel = [...judgeDialog.querySelectorAll('button')].find(el => el.textContent === 'Cancel')!;
+    cancel.click();
+
+    expect(await result).toMatchObject({ ended: 'cancel', kept: 1, notes: [{ round: 1, outcome: 'kept' }] });
+    expect(chat.mock.calls[5][5]?.signal?.aborted).toBe(true);
+    expect(form.props.Caption).toBe('Second attempt');
+    expect(ide.stack.depth).toBe(1);
+    const { dirs: [dir] } = await backend.listDir('/projects/Improve');
+    const path = `/projects/Improve/${dir}`;
+    expect((await backend.listDir(path)).files.map(file => file.name)).toEqual(['log.txt', 'report.html', 'round-00.vbb', 'round-01.vbb']);
+    expect(parseProject(await backend.readTextFile(`${path}/round-01.vbb`)).forms[0].props.Caption).toBe('Second attempt');
+  } finally { localStorage.clear(); }
+});
+
+test.each(['resolves', 'rejects'])('Cancel stops the round when the judge request %s as the button is pressed', async outcome => {
+  const { ide, chat, run } = setupJudging();
+  let finish!: () => void;
+  chat.mockImplementationOnce(() => new Promise((resolve, reject) => {
+    finish = outcome === 'resolves' ? () => resolve('BEST: 2') : () => reject(new Error('Provider unavailable'));
+  }));
+  const result = run();
+  await vi.waitFor(() => expect(chat).toHaveBeenCalledTimes(3));
+  const judgeDialog = [...document.querySelectorAll('.dlg98')].find(el => el.textContent?.includes('Comparing 2 attempts'))!;
+  const cancel = [...judgeDialog.querySelectorAll('button')].find(el => el.textContent === 'Cancel')!;
+  let pressedWhileOpen = false;
+  finish();
+  queueMicrotask(() => {
+    pressedWhileOpen = cancel.isConnected;
+    cancel.click();
+  });
+
+  expect(await result).toMatchObject({ ended: 'cancel', kept: 0, notes: [] });
+  expect(pressedWhileOpen).toBe(true);
+  expect(chat.mock.calls[2][5]?.signal?.aborted).toBe(true);
+  expect(ide.stack.depth).toBe(0);
+});
+
+test('programmatic cleanup closes the judging dialog without marking it cancelled', async () => {
+  const hold = holdDialog(document, 'Comparing 2 attempts');
+  expect(document.querySelector('.dlg98')).not.toBeNull();
+  hold.close();
+  expect(document.querySelector('.dlg98')).toBeNull();
+  expect(hold.cancelled()).toBe(false);
+  expect(await hold.result).toBe('closed');
+});
+
+test('a judge reply cannot apply a change to a project opened during judging', async () => {
+  const { ide, chat, run } = setupJudging();
+  let answer!: (s: string) => void;
+  chat.mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+  const result = run();
+  await vi.waitFor(() => expect(chat).toHaveBeenCalledTimes(3));
+  const replacement = structuredClone(ide.project);
+  replacement.forms[0].props.Caption = 'Replacement project';
+  ide.setProject(replacement);
+  answer('BEST: 2');
+
+  expect(await result).toMatchObject({ ended: 'cancel', kept: 0, notes: [] });
+  expect(replacement.forms[0].props.Caption).toBe('Replacement project');
+  expect(ide.stack.depth).toBe(0);
+});
+
+test.each([
+  { name: 'uses the selected passing attempt', reply: async () => 'BEST: 2', expected: 'Second attempt' },
+  { name: 'uses the first passing attempt when the request fails', reply: async () => { throw new Error('Provider unavailable'); }, expected: 'First attempt' },
+])('the improvement judge $name', async ({ reply, expected }) => {
+  const { form, chat, run } = setupJudging();
+  chat.mockImplementationOnce(reply);
+  expect(await run()).toMatchObject({ ended: 'done', kept: 1 });
+  expect(form.props.Caption).toBe(expected);
+});
+
 test('a round after which the game stops is undone', async () => {
   const { ide, form, c } = setup({ rounds: 2 });
   const r = await improveLoop(ide, c, fake(ide, form.id, { games: ['the game shows no sprites any more', null] }).steps);
@@ -135,6 +234,61 @@ test('the time limit ends the run between rounds', async () => {
   expect(r.ended).toBe('time');
   expect(r.notes.length).toBeLessThan(5);
   expect(improveSummary(r, c)).toContain('time limit of 3 minutes');
+});
+
+test('the time limit prevents later attempts and rolls back an unverified round', async () => {
+  const before = setup({ rounds: 1, minutes: 1, forks: 3 });
+  let now = 0;
+  const first = fake(before.ide, before.form.id);
+  const ask = first.steps.propose;
+  first.steps.now = () => now;
+  first.steps.propose = async (...args) => { now += 65_000; return ask(...args); };
+  expect(await improveLoop(before.ide, before.c, first.steps)).toMatchObject({ ended: 'time', kept: 0 });
+  expect(first.asked).toHaveLength(1);
+  expect(before.form.code).toBe("' start");
+
+  const during = setup({ rounds: 2, minutes: 1 });
+  now = 0;
+  const next = fake(during.ide, during.form.id);
+  const check = next.steps.check;
+  next.steps.now = () => now;
+  next.steps.check = async (...args) => { if (next.checked.length) now += 65_000; return check(...args); };
+  expect(await improveLoop(during.ide, during.c, next.steps)).toMatchObject({ ended: 'time', kept: 1 });
+  expect(during.form.code).toBe("' start\n' idea 1");
+  expect(next.snaps).toEqual([0, 1]);
+});
+
+test('the time limit aborts an outstanding model request', async () => {
+  vi.useFakeTimers();
+  const { ide, chat, run } = setupJudging({ minutes: 1 });
+  chat.mockReset().mockImplementation(() => new Promise(() => {}));
+  let ended: string | undefined;
+  const done = run().then(r => { ended = r.ended; });
+  try {
+    await vi.waitFor(() => expect(chat).toHaveBeenCalledOnce());
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(ended).toBe('time');
+    expect(chat.mock.calls[0][5]?.signal?.aborted).toBe(true);
+    expect(ide.stack.depth).toBe(0);
+  } finally {
+    [...document.querySelectorAll('.dlg98 button')].find(b => b.textContent === 'Cancel')?.dispatchEvent(new MouseEvent('click'));
+    await done;
+    vi.useRealTimers();
+  }
+});
+
+test('an unusable answer after the deadline cannot start a repair while the timer is pending', async () => {
+  vi.useFakeTimers();
+  const { chat, run } = setupJudging({ minutes: 1, forks: 1 });
+  const start = Date.now();
+  chat.mockReset().mockImplementationOnce(async () => {
+    vi.setSystemTime(start + 65_000);
+    return 'This answer is not JSON';
+  }).mockResolvedValueOnce(proposalReply('Unexpected repair'));
+  try {
+    expect(await run()).toMatchObject({ ended: 'time', kept: 0 });
+    expect(chat).toHaveBeenCalledOnce();
+  } finally { vi.useRealTimers(); }
 });
 
 test('the requests: the goal and round, the history shortened past FULL_HISTORY rounds', () => {
@@ -174,6 +328,85 @@ test('ranking, the game problem, the run folder and the report', () => {
   expect(html).toContain('Space &lt;1&gt;');
   expect(html).toContain('round-01.vbb');
   expect(html).toContain('<img src="data:image/png;base64,AA"');
+});
+
+async function saveImprovement(backend: BrowserBackend, caption: string) {
+  const { ide, c } = setup({ rounds: 1, tryAfter: false, effort: 'quick', snapshots: true, goal: `Goal for ${caption}` });
+  ide.filePath = '/projects/Space.vbb';
+  const settings = { ...defaultAiSettings(), model: 'fake-model', vision: false as const, formPicture: 'off' as const };
+  const chat = vi.spyOn(backend, 'aiChat').mockResolvedValueOnce(JSON.stringify({ ops: [{ op: 'form', props: { Caption: caption } }] }));
+  try { return await runImprove(ide, backend, settings, document, c, { quiet: true }); }
+  finally { chat.mockRestore(); }
+}
+
+function desktopFileBackend(): BrowserBackend {
+  const backend = new BrowserBackend();
+  // The in-memory mkdir has the same exclusive-create contract as the desktop backend.
+  Object.defineProperty(backend, 'kind', { value: 'tauri' });
+  return backend;
+}
+
+test.each(['browser', 'desktop'])('two %s improvement runs saved at the same time preserve each snapshot, report and log', async (kind) => {
+  vi.setSystemTime(new Date(2026, 11, 6, 14, 5));
+  try {
+    const desktop = kind === 'desktop' ? desktopFileBackend() : null;
+    await desktop?.fsMkDir('/projects');
+    const first = await saveImprovement(desktop ?? new BrowserBackend(), 'First run');
+    const second = await saveImprovement(desktop ?? new BrowserBackend(), 'Second run');
+    const browser = new BrowserBackend();
+    const { dirs } = await browser.listDir('/projects/Improve');
+    expect(dirs).toHaveLength(2);
+    for (const [run, caption] of [[first, 'First run'], [second, 'Second run']] as const) {
+      expect(run.kept).toBe(1);
+      const dir = dirs.map(name => `/projects/Improve/${name}`).find(path => run.summary.split('\n').includes(path));
+      expect(dir).toBeDefined();
+      expect((await browser.listDir(dir!)).files.map(f => f.name)).toEqual(['log.txt', 'report.html', 'round-00.vbb', 'round-01.vbb']);
+      expect(parseProject(await browser.readTextFile(`${dir}/round-01.vbb`)).forms[0].props.Caption).toBe(caption);
+      expect(await browser.readTextFile(`${dir}/report.html`)).toContain(`Goal for ${caption}`);
+      expect(await browser.readTextFile(`${dir}/log.txt`)).toContain(`Goal for ${caption}`);
+    }
+  } finally {
+    vi.useRealTimers();
+    localStorage.clear();
+  }
+});
+
+test('an improvement run leaves an old snapshot alone when a fresh directory cannot be created', async () => {
+  vi.setSystemTime(new Date(2026, 11, 6, 14, 5));
+  const backend = desktopFileBackend();
+  const old = '/projects/Improve/Space 2026-12-06 1405';
+  try {
+    await backend.fsMkDir('/projects');
+    await backend.fsMkDir('/projects/Improve');
+    await backend.fsMkDir(old);
+    await backend.writeTextFile(`${old}/round-01.vbb`, 'previous snapshot');
+    const mkdir = backend.fsMkDir.bind(backend);
+    vi.spyOn(backend, 'fsMkDir').mockImplementation(path => path === '/projects/Improve' || path === old ? mkdir(path) : Promise.reject(new Error('70|Permission denied')));
+    const result = await saveImprovement(backend, 'Second run');
+    expect(await backend.readTextFile(`${old}/round-01.vbb`)).toBe('previous snapshot');
+    expect((await backend.listDir(old)).files.map(f => f.name)).toEqual(['round-01.vbb']);
+    expect(result.kept).toBe(1);
+    expect(result.summary).not.toContain('Each kept round was saved');
+    expect(result.summary).toContain('Permission denied');
+  } finally {
+    vi.useRealTimers();
+    localStorage.clear();
+  }
+});
+
+test('the improvement summary reports partial saves when the report cannot be written', async () => {
+  const backend = new BrowserBackend();
+  const write = backend.writeTextFile.bind(backend);
+  vi.spyOn(backend, 'writeTextFile').mockImplementation((path, text) => path.endsWith('/report.html') ? Promise.reject(new Error('Permission denied')) : write(path, text));
+  try {
+    const result = await saveImprovement(backend, 'Saved without a report');
+    const { dirs: [dir] } = await backend.listDir('/projects/Improve');
+    const path = `/projects/Improve/${dir}`;
+    expect((await backend.listDir(path)).files.map(f => f.name)).toEqual(['log.txt', 'round-00.vbb', 'round-01.vbb']);
+    expect(result.summary).toContain(path);
+    expect(result.summary).toContain('Could not save report.html: Permission denied');
+    expect(result.summary).not.toContain('Each kept round was saved, with a report');
+  } finally { localStorage.clear(); }
 });
 
 test('the dialog asks for a goal before it starts, keeps the rounds within limits, and has no snapshots for an unsaved project', async () => {

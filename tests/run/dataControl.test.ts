@@ -237,6 +237,160 @@ End Sub`, [
   ]);
 });
 
+function editFirstGridName(grid: HTMLElement): void {
+  grid.querySelector('td[data-r="0"][data-c="1"]')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+  const editor = grid.querySelector<HTMLInputElement>('input.dg-editor')!;
+  editor.value = 'Anna';
+  editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+}
+
+test.each([
+  ['moves the cursor', 'Adodc1.Recordset.MoveNext'],
+  ['rebinds the grid', 'Set DataGrid1.DataSource = Adodc2'],
+  ['unbinds the grid', 'Set DataGrid1.DataSource = Nothing'],
+  ['closes the recordset', 'Adodc1.Recordset.Close'],
+  ['starts a new record', 'Adodc1.Recordset.AddNew'],
+])('DataGrid discards a cell edit when BeforeColUpdate %s', async (_name, change) => {
+  const { out, db, el } = await run(`
+Private Sub DataGrid1_BeforeColUpdate(ByVal ColIndex As Integer, OldValue As Variant, Cancel As Integer)
+  ${change}
+  Debug.Print "changed target"
+End Sub
+Private Sub DataGrid1_Error(ByVal DataError As Integer, Response As Integer)
+  Response = 0
+  Debug.Print "grid error " & DataError
+End Sub`, [
+    ['Adodc', 'Adodc1', { ConnectionString: 'Data Source=people.db', RecordSource: 'People' }],
+    ['Adodc', 'Adodc2', { ConnectionString: 'Data Source=people.db', RecordSource: 'People' }],
+    ['DataGrid', 'DataGrid1', { DataSource: 'Adodc1' }],
+  ]);
+  editFirstGridName(el('DataGrid1'));
+  await settle();
+  expect(db.db('/app/people.db').prepare('SELECT Name FROM People ORDER BY ID').all()).toEqual([
+    { Name: 'Ann' }, { Name: 'Bob' }, { Name: 'Cid' },
+  ]);
+  expect(out).toEqual(['changed target']);
+});
+
+test.each([
+  'AfterColUpdate(ByVal ColIndex As Integer)',
+  'BeforeUpdate(Cancel As Integer)',
+])('DataGrid leaves a later recordset edit pending when %s moves the cursor', async handler => {
+  const { out, db, el } = await run(`
+Private Sub DataGrid1_${handler}
+  Adodc1.Recordset.MoveNext
+  Adodc1.Recordset!Name = "Pending"
+  Debug.Print "staged a second edit"
+End Sub`, [
+    ['Adodc', 'Adodc1', { ConnectionString: 'Data Source=people.db', RecordSource: 'People' }],
+    ['DataGrid', 'DataGrid1', { DataSource: 'Adodc1' }],
+  ]);
+  editFirstGridName(el('DataGrid1'));
+  await settle();
+  expect(out).toEqual(['staged a second edit']);
+  expect(db.db('/app/people.db').prepare('SELECT Name FROM People ORDER BY ID').all()).toEqual([
+    { Name: 'Anna' }, { Name: 'Bob' }, { Name: 'Cid' },
+  ]);
+});
+
+test('DataGrid leaves another row pending when DAO Validate moves during save', async () => {
+  const { out, db, el } = await run(`
+Private Sub Data1_Validate(Action As Integer, Save As Integer)
+  If Action = 6 Then
+    Data1.Recordset.MoveNext
+    Data1.Recordset.Edit
+    Data1.Recordset!Name = "Pending"
+    Debug.Print "staged a second edit"
+  End If
+End Sub`, [DATA, ['DataGrid', 'DataGrid1', { DataSource: 'Data1' }]]);
+  editFirstGridName(el('DataGrid1'));
+  await settle();
+  expect(out).toEqual(['staged a second edit']);
+  expect(db.db('/app/people.db').prepare('SELECT Name FROM People ORDER BY ID').all()).toEqual([
+    { Name: 'Ann' }, { Name: 'Bob' }, { Name: 'Cid' },
+  ]);
+});
+
+test.each([
+  ['restores the previous value for its cell', '', 'Previous'],
+  ['keeps a new program edit to the same cell', 'Adodc1.Recordset!Name = "Chosen"', 'Chosen'],
+  ['keeps an identical value explicitly staged by the program', 'Adodc1.Recordset!Name = "Anna"', 'Anna'],
+])('DataGrid %s when AfterColUpdate rebinds', async (_name, change, pendingName) => {
+  const { out, db, el } = await run(`
+Private Sub DataGrid1_AfterColUpdate(ByVal ColIndex As Integer)
+  ${change}
+  Set DataGrid1.DataSource = Adodc2
+End Sub
+Private Sub Command1_Click()
+  Adodc1.Recordset!Name = "Previous"
+  Adodc1.Recordset!Age = 88
+End Sub
+Private Sub Command2_Click()
+  Debug.Print Adodc1.Recordset.EditMode & " " & Adodc1.Recordset!Name & " " & Adodc1.Recordset!Age
+End Sub`, [
+    ['Adodc', 'Adodc1', { ConnectionString: 'Data Source=people.db', RecordSource: 'People' }],
+    ['Adodc', 'Adodc2', { ConnectionString: 'Data Source=people.db', RecordSource: 'People' }],
+    ['DataGrid', 'DataGrid1', { DataSource: 'Adodc1' }],
+    ['CommandButton', 'Command1'], ['CommandButton', 'Command2'],
+  ]);
+  el('Command1').querySelector('button')!.click();
+  await settle();
+  editFirstGridName(el('DataGrid1'));
+  await settle();
+  el('Command2').querySelector('button')!.click();
+  await settle();
+  expect(out).toEqual([`1 ${pendingName} 88`]);
+  expect(db.db('/app/people.db').prepare('SELECT Name, Age FROM People WHERE ID = 1').get()).toEqual({ Name: 'Ann', Age: 31 });
+});
+
+test('DataGrid leaves a replacement edit pending when AfterColUpdate returns to the same row', async () => {
+  const { out, db, el } = await run(`
+Private Sub DataGrid1_AfterColUpdate(ByVal ColIndex As Integer)
+  Adodc1.Recordset.MoveNext
+  Adodc1.Recordset.MovePrevious
+  Adodc1.Recordset!Age = 88
+End Sub
+Private Sub Command1_Click()
+  Debug.Print Adodc1.Recordset.EditMode & " " & Adodc1.Recordset!Age
+End Sub`, [
+    ['Adodc', 'Adodc1', { ConnectionString: 'Data Source=people.db', RecordSource: 'People' }],
+    ['DataGrid', 'DataGrid1', { DataSource: 'Adodc1' }], ['CommandButton', 'Command1'],
+  ]);
+  editFirstGridName(el('DataGrid1'));
+  await settle();
+  el('Command1').querySelector('button')!.click();
+  await settle();
+  expect(out).toEqual(['1 88']);
+  expect(db.db('/app/people.db').prepare('SELECT Name, Age FROM People WHERE ID = 1').get()).toEqual({ Name: 'Anna', Age: 31 });
+});
+
+test('DataGrid clears its named recordset when DataSource is set to Nothing', async () => {
+  const { out, el } = await run(`
+Private Sub Command1_Click()
+  Debug.Print "before " & DataGrid1.ApproxCount
+  Set DataGrid1.DataSource = Nothing
+  Debug.Print CStr(DataGrid1.DataSource Is Nothing) & "|" & DataGrid1.ApproxCount & "|" & DataGrid1.Text
+End Sub`, [DATA, ['DataGrid', 'DataGrid1', { DataSource: 'Data1' }], ['CommandButton', 'Command1']]);
+  expect(el('DataGrid1').textContent).toContain('Ann');
+  el('Command1').querySelector('button')!.click();
+  await settle();
+  expect(out).toEqual(['before 3', 'True|0|']);
+  expect(el('DataGrid1').textContent).not.toContain('Ann');
+});
+
+test('DataCombo populates and clears the list when RowSource is assigned in code', async () => {
+  const { out, el } = await run(`
+Private Sub Command1_Click()
+  Set DataCombo1.RowSource = Data1
+  Debug.Print DataCombo1.VisibleCount
+  Set DataCombo1.RowSource = Nothing
+  Debug.Print DataCombo1.VisibleCount
+End Sub`, [DATA, ['DataCombo', 'DataCombo1', { ListField: 'Name', BoundColumn: 'ID', Style: 2 }], ['CommandButton', 'Command1']]);
+  el('Command1').querySelector('button')!.click();
+  await settle();
+  expect(out).toEqual([' 3 ', ' 0 ']);
+});
+
 test('DataCombo: the list from RowSource, BoundText from the bound field, a pick is saved to the DataField', async () => {
   const db = peopleDb();
   db.db('/app/people.db').exec(`CREATE TABLE Orders (ID INTEGER PRIMARY KEY, Item TEXT, PersonID INTEGER);
