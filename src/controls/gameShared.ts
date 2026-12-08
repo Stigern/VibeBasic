@@ -175,3 +175,14 @@ export function drawScreenOps(g: CanvasRenderingContext2D, ops: readonly DrawOp[
     g.restore();
   }
 }
+
+/**
+ * Where the game's screen (sw x sh, its own pixels) goes in a canvas of cw x ch css px: stretched to fill it (Stretch), or
+ * scaled the same both ways to fit, centred between black bars.
+ */
+export function placeScreen(sw: number, sh: number, cw: number, ch: number, stretch: boolean): { x: number; y: number; kx: number; ky: number } {
+  const kx = cw / Math.max(1, sw), ky = ch / Math.max(1, sh);
+  if (stretch) return { x: 0, y: 0, kx, ky };
+  const k = Math.min(kx, ky);
+  return { x: (cw - sw * k) / 2, y: (ch - sh * k) / 2, kx: k, ky: k };
+}

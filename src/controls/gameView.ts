@@ -5,7 +5,7 @@
 
 import { FLAG, KIND, decodeFrame, frameSceneKey, type FrameSprite, type GameFrame } from '../model/game';
 import { h } from '../ui98/dom';
-import { FrameQueue, NO_PAINT, drawScreenOps, gameInput, lerp, lerpAngle, type GameInput, type Sample } from './gameShared';
+import { FrameQueue, NO_PAINT, drawScreenOps, gameInput, lerp, lerpAngle, placeScreen, type GameInput, type Sample } from './gameShared';
 import type { Ctx, Renderer } from './render';
 
 interface PaintState { sample: Sample<GameFrame> | null; width: number; height: number; dpr: number }
@@ -19,13 +19,13 @@ export function gameView(c: Ctx): Renderer {
   const images: HTMLImageElement[] = [];
   let imageList: string[] = [];
   let input: GameInput | null = null;
-  let view = { x: 0, y: 0, k: 1 };   // the logical screen's placement in the canvas (css px)
+  let view = { x: 0, y: 0, kx: 1, ky: 1 };   // the logical screen's placement in the canvas (css px)
   let dirty = true;
   let painted: PaintState | null = null;
 
   function logical(e: MouseEvent): [number, number] {
     const r = canvas!.getBoundingClientRect();
-    return [Math.round((e.clientX - r.left - view.x) / view.k), Math.round((e.clientY - r.top - view.y) / view.k)];
+    return [Math.round((e.clientX - r.left - view.x) / view.kx), Math.round((e.clientY - r.top - view.y) / view.ky)];
   }
 
   function acceptsInput(): boolean {
@@ -86,13 +86,12 @@ export function gameView(c: Ctx): Renderer {
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.imageSmoothingEnabled = !c.bool('PixelArt');
     const [sw, sh] = p ? p.b.f.scr : [cw, ch];
-    const k = Math.min(cw / Math.max(1, sw), ch / Math.max(1, sh));
-    view = { x: (cw - sw * k) / 2, y: (ch - sh * k) / 2, k };
+    view = placeScreen(sw, sh, cw, ch, c.bool('Stretch'));
     g.fillStyle = '#000';
     g.fillRect(0, 0, cw, ch);
     g.save();
     g.translate(view.x, view.y);
-    g.scale(k, k);
+    g.scale(view.kx, view.ky);
     g.beginPath(); g.rect(0, 0, sw, sh); g.clip();
     g.fillStyle = c.color('BackColor');
     g.fillRect(0, 0, sw, sh);
@@ -165,7 +164,7 @@ export function gameView(c: Ctx): Renderer {
         imageList = c.list('GameImages');
         dirty = true;
       }
-      if (keys === null || keys.has('PixelArt') || keys.has('BackColor')) dirty = true;
+      if (keys === null || keys.has('PixelArt') || keys.has('Stretch') || keys.has('BackColor')) dirty = true;
       if (keys === null || keys.has('GameFrame')) arrive(c.props.GameFrame);
     },
     destroy() {

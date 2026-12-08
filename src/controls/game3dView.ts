@@ -6,7 +6,7 @@
 import { frameSceneKey } from '../model/game';
 import { decodeFrame3d, type FrameObject, type Game3DFrame } from '../model/game3d';
 import { h } from '../ui98/dom';
-import { FrameQueue, NO_PAINT, drawScreenOps, gameInput, lerp, lerpAngle, type GameInput, type Sample } from './gameShared';
+import { FrameQueue, NO_PAINT, drawScreenOps, gameInput, lerp, lerpAngle, placeScreen, type GameInput, type Sample } from './gameShared';
 import { Raster3D, type Texture } from './raster3d';
 import type { Ctx, Renderer } from './render';
 
@@ -44,7 +44,7 @@ export function game3dView(c: Ctx): Renderer {
   let imageList: string[] = [];
   const textures = new Map<string, Texture | 'loading' | 'failed'>();
   let input: GameInput | null = null;
-  let view = { x: 0, y: 0, k: 1 };   // the game's screen placed in the canvas (css px)
+  let view = { x: 0, y: 0, kx: 1, ky: 1 };   // the game's screen placed in the canvas (css px)
   let dirty = true;
   let painted: PaintState | null = null;
 
@@ -56,7 +56,7 @@ export function game3dView(c: Ctx): Renderer {
   function logical(e: MouseEvent): [number, number] {
     if (locked()) { const f = queue.pick()?.b.f; return f ? [Math.round(f.scr[0] / 2), Math.round(f.scr[1] / 2)] : [0, 0]; }   // held: the centre
     const r = canvas!.getBoundingClientRect();
-    return [Math.round((e.clientX - r.left - view.x) / view.k), Math.round((e.clientY - r.top - view.y) / view.k)];
+    return [Math.round((e.clientX - r.left - view.x) / view.kx), Math.round((e.clientY - r.top - view.y) / view.ky)];
   }
 
   function acceptsInput(): boolean {
@@ -177,8 +177,7 @@ export function game3dView(c: Ctx): Renderer {
     }
     const f = p.b.f;
     const [sw, sh] = f.scr;
-    const k = Math.min(cw / Math.max(1, sw), ch / Math.max(1, sh));
-    view = { x: (cw - sw * k) / 2, y: (ch - sh * k) / 2, k };
+    view = placeScreen(sw, sh, cw, ch, c.bool('Stretch'));
     const l = lowRes(sw, sh);
     if (l) {
       const now = between(p.a.f, f, p.k), objects = now.objects;
@@ -186,11 +185,11 @@ export function game3dView(c: Ctx): Renderer {
       l.raster.render({ cam, env: f.env, objects }, texture);
       l.g.putImageData(l.image, 0, 0);
       g.imageSmoothingEnabled = false;
-      g.drawImage(l.canvas, view.x, view.y, sw * k, sh * k);
+      g.drawImage(l.canvas, view.x, view.y, sw * view.kx, sh * view.ky);
     }
     g.save();
     g.translate(view.x, view.y);
-    g.scale(k, k);
+    g.scale(view.kx, view.ky);
     g.beginPath(); g.rect(0, 0, sw, sh); g.clip();
     drawScreenOps(g, f.d);
     g.restore();
@@ -214,7 +213,7 @@ export function game3dView(c: Ctx): Renderer {
         imageList = c.list('GameImages');
         dirty = true;
       }
-      if (keys === null || keys.has('BackColor')) dirty = true;
+      if (keys === null || keys.has('BackColor') || keys.has('Stretch')) dirty = true;
       if (keys === null || keys.has('GameFrame')) arrive(c.props.GameFrame);
     },
     destroy() {

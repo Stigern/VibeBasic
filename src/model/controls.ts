@@ -1167,7 +1167,7 @@ export const CONTROL_TYPES: Record<ControlType, ControlTypeDef> = {
     props: [
       ...common(),
       color('BackColor', 0x302020), bool('Running', true), int('FrameRate', 60, { min: 1, max: 240 }),
-      int('ScreenWidth', 0, { min: 0, max: 32767 }), int('ScreenHeight', 0, { min: 0, max: 32767 }), bool('PixelArt', false),
+      int('ScreenWidth', 0, { min: 0, max: 32767 }), int('ScreenHeight', 0, { min: 0, max: 32767 }), bool('PixelArt', false), bool('Stretch', true),
       int('WorldWidth', 0, { min: 0 }), int('WorldHeight', 0, { min: 0 }),
       rt('CameraX', 'int', 0), rt('CameraY', 'int', 0), rt('Zoom', 'int', 1),
       rt('MouseX', 'int', 0, 'ro'), rt('MouseY', 'int', 0, 'ro'), rt('MouseButton', 'int', 0, 'ro'),
@@ -1204,7 +1204,7 @@ export const CONTROL_TYPES: Record<ControlType, ControlTypeDef> = {
       color('BackColor', 0x704828), bool('Running', true), int('FrameRate', 60, { min: 1, max: 240 }),
       int('ScreenWidth', 640, { min: 0, max: 1280 }), int('ScreenHeight', 480, { min: 0, max: 960 }),
       int('FieldOfView', 60, { min: 10, max: 170 }), int('ViewDistance', 100, { min: 1 }), int('FogStart', 40, { min: 0 }),
-      int('Ambient', 40, { min: 0, max: 100 }), bool('Dither', true), bool('Wobble', true), bool('MouseLook', false),
+      int('Ambient', 40, { min: 0, max: 100 }), bool('Dither', true), bool('Wobble', true), bool('MouseLook', false), bool('Stretch', true),
       rt('CameraX', 'int', 0), rt('CameraY', 'int', 3), rt('CameraZ', 'int', -10), rt('CameraYaw', 'int', 0), rt('CameraPitch', 'int', -10),
       rt('MouseX', 'int', 0, 'ro'), rt('MouseY', 'int', 0, 'ro'), rt('MouseButton', 'int', 0, 'ro'), rt('MouseDX', 'int', 0, 'ro'), rt('MouseDY', 'int', 0, 'ro'),
       rt('FPS', 'int', 0, 'ro'), rt('Time', 'int', 0, 'ro'), rt('ObjectCount', 'int', 0, 'ro'),
