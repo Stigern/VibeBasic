@@ -96,8 +96,8 @@ export const THIN = 0.5;
 
 /** The instruction Ask AI adds when the flicker check is ticked. */
 export const ZFIGHT_INSTRUCTION = `Avoid flickering surfaces (z-fighting) in the 3D view: never put two surfaces in the same plane where they overlap. Layer flat things that lie on each other at least ${GAP} apart in Y (ground 0, roads one way ${GAP}, the roads that cross them ${2 * GAP}, markings ${3 * GAP}: crossing roads at the same Y flicker where they cross), and do not let boxes share a side, top or bottom face.`
-  + ' Other things that look like flicker in this renderer: Wobble = True snaps corners to whole pixels so everything jitters as the camera moves'
-  + ` (Game3D1.Wobble = False for a steady picture), Dither = True makes a dot pattern that crawls (Dither = False), flat markings thinner than ${THIN}`
+  + ' Keep Wobble and Dither on: the slight jitter of corners snapped to whole pixels and the dot pattern of the colours are the'
+  + ` PlayStation look this renderer is made for (turn them off only when the request asks for a steady, smooth picture). Flat markings thinner than ${THIN}`
   + ' break up and shimmer in the distance, and a FogStart close to the ViewDistance makes things pop in at the horizon (FogStart about half the ViewDistance).';
 
 /** The 3D view's settings that matter for flicker, as the game has them while it runs. */

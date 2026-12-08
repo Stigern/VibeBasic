@@ -28,8 +28,16 @@ import { parseColor } from '../sprite/colors';
 
 export const SHAPE = { box: 0, sphere: 1, cylinder: 2, cone: 3, pyramid: 4, plane: 5, billboard: 6, wedge: 7, dome: 8, capsule: 9, bevel: 10, terrain: 11 } as const;
 export const SHAPE_NAMES = ['box', 'sphere', 'cylinder', 'cone', 'pyramid', 'plane', 'billboard', 'wedge', 'dome', 'capsule', 'bevel', 'terrain'] as const;
-/** flipX: a billboard drawn mirrored. glow: not lit (full colour in the dark). */
-export const FLAG3D = { flipX: 1, glow: 2 } as const;
+/** flipX: a billboard drawn mirrored. glow: not lit (full colour in the dark). The blend mode (BLEND) is in the bits from blendShift. */
+export const FLAG3D = { flipX: 1, glow: 2, blendShift: 2 } as const;
+/**
+ * An object's Blend: how it mixes with what is behind it, the PlayStation's four semi-transparency modes (B: behind, F: the object).
+ * normal: Alpha as set (opaque at 1); half: B/2 + F/2; add: B + F (light, fire, glow); subtract: B - F (shadows); quarter: B + F/4.
+ */
+export const BLEND = { normal: 0, half: 1, add: 2, subtract: 3, quarter: 4 } as const;
+export const BLEND_NAMES = ['normal', 'half', 'add', 'subtract', 'quarter'] as const;
+/** The blend mode of a frame object's flags. */
+export const blendOf = (flags: number): number => (flags >> FLAG3D.blendShift) & 7;
 
 /** One object in a frame: [id, shape, x, y, z, yaw, pitch, roll, w, h, d, colour 0xRRGGBB, texture (-1: none),
  *  [frame, frameW, frameH] of a sprite sheet (or 0), tile (world units per texture repeat, 0: once per face), flags, alpha (0-1),

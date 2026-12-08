@@ -7,12 +7,14 @@
 //   - with Dither, colours are cut to 15 bits (5 per channel) through a 4 x 4 ordered dither;
 //   - lighting is per vertex (Gouraud), with one directional light and an ambient level;
 //   - distance fog fades everything into the sky colour, and nothing past the view distance is drawn.
+//   - textures are cut to 5 bits a channel (with Dither), and an object's Blend picks one of the four PlayStation
+//     semi-transparency modes (half, add, subtract, quarter).
 // Unlike the real hardware it keeps a depth buffer, so objects never show through each other.
 // Pure: no DOM. The window (game3dView.ts) gives it the textures as pixels and puts the buffer on a canvas.
 
 import { heightmap, groundColor, WATER_RGB } from '../model/terrain3d';
 import { rng } from '../model/generate3d';
-import { ENV, FLAG3D, SHAPE, apply3, focal, mul3, rotation, viewRotation, type FrameObject } from '../model/game3d';
+import { BLEND, ENV, FLAG3D, SHAPE, apply3, blendOf, focal, mul3, rotation, viewRotation, type FrameObject } from '../model/game3d';
 
 /** A texture: pixels as in an ImageData's 32-bit view (little endian: 0xAABBGGRR). */
 export interface Texture { w: number; h: number; px: Uint32Array }
@@ -328,6 +330,8 @@ interface Vtx { x: number; y: number; z: number; u: number; v: number; r: number
 interface TexRef { px: Uint32Array; tw: number; x0: number; y0: number; rw: number; rh: number }
 
 const NEAR = 0.05;
+/** The offset of the sampled point from the pixel centre (see triangle). */
+const NUDGE_X = 1 / 1031, NUDGE_Y = 1 / 2053;
 /** The 4 x 4 ordered dither, as offsets of -4 to 3 (the steps of a 5-bit channel are 8). */
 const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map(b => (b >> 1) - 4);
 
@@ -364,6 +368,8 @@ export class Raster3D {
   private wobble = true;
   private fog: [number, number, number] = [0, 0, 0];
   private alpha = 1;
+  /** The blend mode of the object being drawn (BLEND). */
+  private blend = 0;
   /** Scratch: the vertices of the object being drawn (ST numbers each), and of one clipped polygon. */
   private verts = new Float64Array(256 * ST);
   private poly = new Float64Array(8 * ST);
@@ -404,7 +410,7 @@ export class Raster3D {
     for (const o of view.objects) {
       if (!(o[16] > 0)) continue;
       const z = V[6] * (o[2] - cx) + V[7] * (o[3] - cy) + V[8] * (o[4] - cz);
-      (o[16] >= 1 ? solid : clear).push({ o, z });
+      (o[16] >= 1 && blendOf(o[15]) === BLEND.normal ? solid : clear).push({ o, z });
     }
     solid.sort((a, b) => a.z - b.z);
     clear.sort((a, b) => b.z - a.z);
@@ -418,6 +424,7 @@ export class Raster3D {
       if (vz + reach < NEAR || vz - reach > far) continue;   // behind the camera, or too far
       if ((vx - tx * vz) * kx > reach || (-vx - tx * vz) * kx > reach || (vy - ty * vz) * ky > reach || (-vy - ty * vz) * ky > reach) continue;   // beside the view
       this.alpha = Math.min(1, o[16]);
+      this.blend = blendOf(o[15]);
       const base0 = ((rgb >> 16) & 255) / 255, base1 = ((rgb >> 8) & 255) / 255, base2 = (rgb & 255) / 255;
       const tex = texI >= 0 ? texture(texI) : null;
       const ref: TexRef | null = tex ? texRef(tex, sheet) : null;
@@ -529,7 +536,7 @@ export class Raster3D {
     if (area === 0 || !Number.isFinite(area)) return;
     if (area < 0) { const t = b; b = c; c = t; area = -area; }
     const ax = s[a + SX], ay = s[a + SY], bx = s[b + SX], by = s[b + SY], cx = s[c + SX], cy = s[c + SY];
-    const { w, h, color, depth, alpha } = this;
+    const { w, h, color, depth, alpha, blend } = this;
     const minX = Math.max(0, Math.floor(Math.min(ax, bx, cx))), maxX = Math.min(w - 1, Math.ceil(Math.max(ax, bx, cx)));
     const minY = Math.max(0, Math.floor(Math.min(ay, by, cy))), maxY = Math.min(h - 1, Math.ceil(Math.max(ay, by, cy)));
     if (minX > maxX || minY > maxY) return;
@@ -537,7 +544,9 @@ export class Raster3D {
     const inv = 1 / area;
     // edge functions: w0 is the weight of a (edge b-c), w1 of b (edge c-a), w2 of c (edge a-b)
     const e0y = cx - bx, e1y = ax - cx, e2y = bx - ax;
-    const px0 = minX + 0.5, py0 = minY + 0.5;
+    // pixel centres, nudged a hair off the half pixel: an edge two triangles share (a quad's diagonal, through whole and half
+    // pixels) then never passes exactly through a centre, so exactly one of them draws it (twice shows as a line on a see-through quad)
+    const px0 = minX + 0.5 + NUDGE_X, py0 = minY + 0.5 + NUDGE_Y;
     let r0 = (cx - bx) * (py0 - by) - (cy - by) * (px0 - bx);
     let r1 = (ax - cx) * (py0 - cy) - (ay - cy) * (px0 - cx);
     let r2 = (bx - ax) * (py0 - ay) - (by - ay) * (px0 - ax);
@@ -555,7 +564,7 @@ export class Raster3D {
     const du = (d0x * ua + d1x * ub + d2x * uc) * inv, dv = (d0x * va + d1x * vb + d2x * vc) * inv;
     const dR = (d0x * Ra + d1x * Rb + d2x * Rc) * inv, dG = (d0x * Ga + d1x * Gb + d2x * Gc) * inv, dB = (d0x * Ba + d1x * Bb + d2x * Bc) * inv;
     const dF = (d0x * Fa + d1x * Fb + d2x * Fc) * inv;
-    const dither = this.dither, opaque = alpha >= 1, ialpha = 1 - alpha;
+    const dither = this.dither, opaque = alpha >= 1 && blend === BLEND.normal, ialpha = 1 - alpha;
     const [fr, fg, fb] = this.fog;
     const tpx = ref?.px, tw = ref?.tw ?? 0, tx0 = ref?.x0 ?? 0, ty0 = ref?.y0 ?? 0, rw = ref?.rw ?? 1, rh = ref?.rh ?? 1;
     for (let y = minY; y <= maxY; y++, r0 += e0y, r1 += e1y, r2 += e2y) {
@@ -582,12 +591,18 @@ export class Raster3D {
           const t = tpx[(ty0 + tv) * tw + tx0 + tu];
           if ((t >>> 24) < 128) continue;   // see-through pixel of a sprite
           tr = t & 255; tg = (t >>> 8) & 255; tb = (t >>> 16) & 255;
+          // PlayStation textures hold 5 bits a channel
+          if (dither) { tr &= 0xf8; tg &= 0xf8; tb &= 0xf8; }
         }
         let R = tr * lr, G = tg * lg, B = tb * lb;
         R += (fr - R) * fo; G += (fg - G) * fo; B += (fb - B) * fo;
         if (!opaque) {
-          const d = color[i];
-          R = R * alpha + (d & 255) * ialpha; G = G * alpha + ((d >>> 8) & 255) * ialpha; B = B * alpha + ((d >>> 16) & 255) * ialpha;
+          const d = color[i], dr = d & 255, dg = (d >>> 8) & 255, db = (d >>> 16) & 255;
+          if (blend === BLEND.half) { R = (dr + R) / 2; G = (dg + G) / 2; B = (db + B) / 2; }
+          else if (blend === BLEND.add) { R += dr; G += dg; B += db; }
+          else if (blend === BLEND.subtract) { R = dr - R; G = dg - G; B = db - B; }
+          else if (blend === BLEND.quarter) { R = dr + R / 4; G = dg + G / 4; B = db + B / 4; }
+          else { R = R * alpha + dr * ialpha; G = G * alpha + dg * ialpha; B = B * alpha + db * ialpha; }
         }
         if (dither) {
           const o = BAYER[row | (x & 3)];

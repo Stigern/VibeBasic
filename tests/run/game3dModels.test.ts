@@ -5,7 +5,7 @@ import { GAME3D_FPS_EXAMPLE, GAME3D_NOTES } from '../../src/ai/context';
 import { VBRuntimeError } from '../../src/lang/errors';
 import { Nothing, type VBValue } from '../../src/lang/values';
 import { newControl, newForm, newProject } from '../../src/model/controls';
-import { decodeFrame3d, type Game3DFrame } from '../../src/model/game3d';
+import { BLEND, blendOf, decodeFrame3d, type Game3DFrame } from '../../src/model/game3d';
 import { MODEL_NAMES, parseModel, parseModelParts } from '../../src/model/models3d';
 import type { Project, PropValue } from '../../src/model/types';
 import { Game3DControl, Object3D } from '../../src/run/objects/game3dControl';
@@ -205,4 +205,18 @@ test('gen: looks add a generated model, different each time unless seed= is give
   await e.step();
   expect(e.lastFrame().o.length).toBeGreaterThan(8);
   await expect(e.add('x', 'gen:unicorn')).rejects.toThrow(/is not a generator/);
+});
+
+test('Blend takes a PlayStation mode by name or number and goes into the frame', async () => {
+  const e = engine();
+  const o = await e.add('fire', 'cube:1:orange', 0, 0, 5);
+  set(o, 'Blend', 'Add');
+  expect(get(o, 'Blend')).toBe(BLEND.add);
+  await e.step();
+  expect(e.lastFrame().o.some(x => blendOf(x[15]) === BLEND.add)).toBe(true);
+  set(o, 'Blend', 3);
+  expect(get(o, 'Blend')).toBe(BLEND.subtract);
+  expect(() => set(o, 'Blend', 'nonsense')).toThrow(/Type mismatch/);   // an unknown name, as VB would
+  set(o, 'Blend', 9);
+  expect(get(o, 'Blend')).toBe(BLEND.normal);
 });

@@ -312,7 +312,7 @@ export const GAME3D_NOTES = [
   '- o.Texture = "grass" (also "checker", "bricks", "stone", "wood", "water", "sand", "dirt", "metal", "tiles", "lava", "crate", "asphalt", "concrete"; no other words; "bricks:gray" tints it; or "sprite:..." or a picture file).'
     + ' o.TextureSize = 4 repeats it every 4 units (0: once per face).',
   '- Properties: X, Y, Z, VX, VY, VZ, AX, AY, AZ (gravity: AY = -15), Speed (forward along Yaw), Yaw, Pitch, Roll, Spin (degrees per second of Yaw), Scale,'
-    + ' Width, Height, Depth, Bottom, Top, Color, Alpha (0-1), Visible, Glow (not shaded), FlipX, Parent (o.Parent = car: it moves and turns with car; X, Y, Z are then on car),'
+    + ' Width, Height, Depth, Bottom, Top, Color, Alpha (0-1), Blend ("half", "add" for fire, light and magic, "subtract" for shadows, "quarter": the see-through modes of the PlayStation), Visible, Glow (not shaded), FlipX, Parent (o.Parent = car: it moves and turns with car; X, Y, Z are then on car),'
     + ' Name, Tag, Value. Any other property you assign is kept (o.Health = 3).',
   '- Methods: o.Remove, o.Move 2 (forward), o.Strafe 1 (right), o.Turn 90, o.PointTo x, y, z (or an object), o.MoveTo x, y, z, [speed] (then Game3D1_Arrived(ByVal O As Object)),'
     + ' o.Stop, o.DistanceTo(x, y, z) (or an object), o.Overlaps(other), o.Touching("nameOrTag"), o.Animate "walk" (a sprite).',

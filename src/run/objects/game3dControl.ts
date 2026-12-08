@@ -11,7 +11,7 @@ import { VBRuntimeError } from '../../lang/errors';
 import { Empty, Nothing, VBArray, VBRef, coerce, isObject, toBool, toNumber, toStr, type VBValue } from '../../lang/values';
 import { frameSceneKey, gameScreen, type DrawOp } from '../../model/game';
 import {
-  DEG, ENV, FLAG3D, SHAPE, SHAPE_NAMES, apply3, encodeFrame3d, focal, parseShape, rgbOf, rotation, shapeProblem, viewRotation, transpose3,
+  BLEND_NAMES, DEG, ENV, FLAG3D, SHAPE, SHAPE_NAMES, apply3, encodeFrame3d, focal, parseShape, rgbOf, rotation, shapeProblem, viewRotation, transpose3,
   type FrameObject,
 } from '../../model/game3d';
 import { heightAt, heightmap, isTerrainLook, parseTerrain, type TerrainSpec } from '../../model/terrain3d';
@@ -44,6 +44,8 @@ class Thing {
   x = 0; y = 0; z = 0; vx = 0; vy = 0; vz = 0; ax = 0; ay = 0; az = 0;
   yaw = 0; pitch = 0; roll = 0; spin = 0; scale = 1; alpha = 1;
   visible = true; glow = false; flipX = false;
+  /** Blend (BLEND): how the object mixes with what is behind it. */
+  blend = 0;
   /** The size before Scale (world units). */
   w = 1; h = 1; d = 1;
   kind: number = SHAPE.box;
@@ -161,7 +163,7 @@ function rayHit(o: number[], d: number[], b: Bounds): number | null {
 }
 
 export const OBJECT3D_PROPS = new Set(['name', 'tag', 'value', 'x', 'y', 'z', 'vx', 'vy', 'vz', 'ax', 'ay', 'az', 'speed', 'yaw', 'pitch', 'roll',
-  'spin', 'scale', 'alpha', 'visible', 'glow', 'flipx', 'width', 'height', 'depth', 'bottom', 'top', 'color', 'texture', 'texturesize',
+  'spin', 'scale', 'alpha', 'blend', 'visible', 'glow', 'flipx', 'width', 'height', 'depth', 'bottom', 'top', 'color', 'texture', 'texturesize',
   'shape', 'frame', 'framecount', 'parent', 'removed', 'moving', 'solid', 'onground']);
 export const OBJECT3D_METHODS = new Set(['remove', 'moveto', 'stop', 'pointto', 'turn', 'move', 'strafe', 'distanceto', 'overlaps', 'touching',
   'animate']);
@@ -209,6 +211,7 @@ export class Object3D implements VBObject {
       case 'alpha': return t.alpha;
       case 'visible': return t.visible;
       case 'glow': return t.glow;
+      case 'blend': return t.blend;
       case 'flipx': return t.flipX;
       case 'width': return t.dw;
       case 'height': return t.dh;
@@ -256,6 +259,13 @@ export class Object3D implements VBObject {
       case 'alpha': t.alpha = Math.max(0, Math.min(1, n())); return;
       case 'visible': t.visible = toBool(value); return;
       case 'glow': t.glow = toBool(value); return;
+      case 'blend': {
+        // a number 0-4, or the mode's name ("add")
+        const name = typeof value === 'string' ? BLEND_NAMES.indexOf(value.trim().toLowerCase() as typeof BLEND_NAMES[number]) : -1;
+        const b = name >= 0 ? name : Math.round(n());
+        t.blend = b >= 0 && b < BLEND_NAMES.length ? b : 0;
+        return;
+      }
       case 'flipx': t.flipX = toBool(value); return;
       case 'width': t.w = Math.max(0, n()) / (t.scale || 1); return;
       case 'height': t.h = Math.max(0, n()) / (t.scale || 1); return;
@@ -657,7 +667,7 @@ export class Game3DControl implements RichControl {
     const list = this.things.filter(t => t.visible && t.alpha > 0 && !t.group && this.shown(t) && (!me || t.root() !== me));
     const o: FrameObject[] = list.map(t => {
       const p = placed(t);
-      const flags = (t.flipX ? FLAG3D.flipX : 0) | (t.glow ? FLAG3D.glow : 0);
+      const flags = (t.flipX ? FLAG3D.flipX : 0) | (t.glow ? FLAG3D.glow : 0) | (t.blend << FLAG3D.blendShift);
       const sheet: FrameObject[13] = t.image >= 0 && t.frameW > 0 ? [t.frame % Math.max(1, t.frames), t.frameW, t.frameH] : 0;
       if (t.ground) return [t.id, t.kind, r3(p.x), r3(p.y), r3(p.z), 0, 0, 0, r3(t.dw * p.s), r3(t.dh * p.s), r3(t.dd * p.s), t.color, t.image, 0, t.tile, flags, t.alpha, t.ground.key];
       return [t.id, t.kind, r3(p.x), r3(p.y), r3(p.z), r3(p.yaw), r3(p.pitch), r3(p.roll), r3(t.dw * p.s), r3(t.dh * p.s), r3(t.dd * p.s), t.color, t.image, sheet, t.tile, flags, t.alpha];

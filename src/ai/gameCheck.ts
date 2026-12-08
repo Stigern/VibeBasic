@@ -32,7 +32,7 @@ export const SPRITE_MEMBERS = [
 ];
 /** The Object3D members as the notes spell them (OBJECT3D_PROPS, OBJECT3D_METHODS; a test keeps them equal). */
 export const OBJECT3D_MEMBERS = [
-  'Name', 'Tag', 'Value', 'X', 'Y', 'Z', 'VX', 'VY', 'VZ', 'AX', 'AY', 'AZ', 'Speed', 'Yaw', 'Pitch', 'Roll', 'Spin', 'Scale', 'Alpha', 'Visible', 'Glow', 'FlipX',
+  'Name', 'Tag', 'Value', 'X', 'Y', 'Z', 'VX', 'VY', 'VZ', 'AX', 'AY', 'AZ', 'Speed', 'Yaw', 'Pitch', 'Roll', 'Spin', 'Scale', 'Alpha', 'Blend', 'Visible', 'Glow', 'FlipX',
   'Width', 'Height', 'Depth', 'Bottom', 'Top', 'Color', 'Texture', 'TextureSize', 'Shape', 'Frame', 'FrameCount', 'Parent', 'Removed', 'Moving', 'Solid', 'OnGround',
   'Remove', 'MoveTo', 'Stop', 'PointTo', 'Turn', 'Move', 'Strafe', 'DistanceTo', 'Overlaps', 'Touching', 'Animate',
 ];
