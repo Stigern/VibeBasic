@@ -4,6 +4,23 @@ All notable changes to VibeBasic. Format follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-08
+
+**Games fill their window, and 3D looks more like a PlayStation 1.** GameView and Game3DView stretch the game to the whole control, 3D objects get the PlayStation's four see-through modes, and an AI answer that only thought is no longer lost.
+
+### Added
+- **Stretch** on GameView and Game3DView, True by default: the game's screen (640 x 480, say) is stretched to fill the control, so a wide window has no black bars. Stretch = False keeps the old fit with bars. The mouse coordinates follow the stretch.
+- **Blend** on 3D objects: the PlayStation's four see-through modes, `"half"`, `"add"` (fire, light, magic), `"subtract"` (shadows) and `"quarter"`, or 1 to 4. `"normal"` (0) uses Alpha as before. The AI knows them.
+
+### Changed
+- **Closer to PlayStation 1 graphics.** With Dither on, textures hold 5 bits a channel, as on the PlayStation.
+- The AI Wizard's No flickering choice keeps Wobble and Dither on: they are the look of the renderer. The AI turns them off only when the request asks for a steady, smooth picture.
+
+### Fixed
+- An AI answer that ended with thinking only (Effort Maximum, a large 3D game) is now finished from the end of that thinking. Before, the automatic wrap-up started over without it and could run out of thinking budget, and the whole request was lost.
+- A see-through quad (Alpha or Blend) in a Game3DView no longer shows a line along its diagonal.
+- The Properties window and IntelliSense describe Stretch on the game controls, not as the Image control's.
+
 ## [0.24.0] - 2026-12-08
 
 **Synthesized instrument sounds, project sounds and music, an easy AI start, and an AI tuned in test rounds.** Music can use synthesized instrument sounds and drums, the project's own sounds and music live in the Project Explorer like sprites and the AI uses them, Get Started with AI sets up a model, and the AI Wizard, Ask AI and Improve were run round after round against a local Qwen model: one window from start to end, games played and checked before they are kept, and a flicker check for 3D games.
