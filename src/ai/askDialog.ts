@@ -1523,7 +1523,10 @@ async function converse<A extends { notes: string[]; problems: string[] }>(
       if (outer.signal?.aborted || !(ui.wrapUp?.aborted || noAnswer || longThought)) throw e;
       if (!ui.quiet) log.separator(longThought ? THOUGHT_LONG_SEPARATOR : noAnswer ? NO_ANSWER_SEPARATOR : WRAP_UP_SEPARATOR);
       ui.setLabel(longThought ? THOUGHT_LONG_LABEL : noAnswer ? NO_ANSWER_LABEL : WRAP_UP_LABEL);
-      current = longThought ? continueMessages(current, partial.reasoning ?? '') : wrapUpMessages(current, partial.content);
+      // An empty answer after thinking goes on from that thinking too (live 2026-12-08: a Maximum form request thought 75,791
+      // tokens and stopped without an answer; the wrap-up started over at low without it and thought past its budget).
+      const fromThinking = longThought || (noAnswer && !partial.content.trim() && !!partial.reasoning?.trim());
+      current = fromThinking ? continueMessages(current, partial.reasoning ?? '') : wrapUpMessages(current, partial.content);
       level = 'low';
       attempts = 0;
       o = outer;

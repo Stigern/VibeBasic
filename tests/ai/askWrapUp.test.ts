@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Wrap up in the waiting dialog: the request in flight stops, and a short, complete answer is asked for in the same dialog.
 import { afterEach, expect, test, vi } from 'vitest';
-import { NO_ANSWER_LABEL, WRAP_UP_ANSWER, WRAP_UP_KEEP, WRAP_UP_LABEL, WRAP_UP_NOW, askAi, wrapUpMessages } from '../../src/ai/askDialog';
+import { CONTINUE_THINKING, NO_ANSWER_LABEL, WRAP_UP_ANSWER, WRAP_UP_KEEP, WRAP_UP_LABEL, WRAP_UP_NOW, askAi, wrapUpMessages } from '../../src/ai/askDialog';
 import { AI_EMPTY_ANSWER } from '../../src/ai/sse';
 import { aiLogEntries, clearAiLog } from '../../src/ai/aiLog';
 import type { AiChatOptions } from '../../src/ai/sse';
@@ -129,7 +129,9 @@ test('a request that ends with thinking only is wrapped up once, automatically, 
   await vi.waitFor(() => expect(calls).toHaveLength(2));
   expect(text()).toContain(NO_ANSWER_LABEL);
   expect(calls[1].level).toBe('low');
-  expect(calls[1].msgs.at(-1)).toEqual({ role: 'user', content: WRAP_UP_NOW });
+  // it goes on from its thinking instead of starting over
+  expect(calls[1].msgs.at(-1)!.content).toContain(CONTINUE_THINKING);
+  expect(calls[1].msgs.at(-1)!.content).toContain('Let me draft the whole program first...');
   expect(aiLogEntries()[1]).toMatchObject({ status: 'error', errorKind: 'empty_answer' });
   calls[1].resolve(OPS);
   await vi.waitFor(() => expect(text()).toContain('AI Suggestion'));
