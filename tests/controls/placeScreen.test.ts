@@ -14,3 +14,11 @@ test('without Stretch the screen keeps its shape, centred between bars', () => {
 test('both game controls stretch by default', () => {
   for (const t of ['GameView', 'Game3DView'] as const) expect(getPropDef(t, 'Stretch')?.default).toBe(true);
 });
+
+test('the game controls describe their own Stretch; the Image control keeps its', async () => {
+  const { describeProperty } = await import('../../src/ide/propertyInfo');
+  expect(describeProperty('Stretch', 'Game3DView')).toMatch(/game's screen is stretched/);
+  expect(describeProperty('Stretch', 'GameView')).toMatch(/game's screen is stretched/);
+  expect(describeProperty('Stretch', 'Image')).toMatch(/Image control/);
+  expect(describeProperty('Stretch')).toMatch(/Image control/);
+});

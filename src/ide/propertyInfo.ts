@@ -496,7 +496,14 @@ const DESCRIPTIONS: Record<string, string> = {
   Y2: 'Returns/sets the y-coordinate of the ending point of the line.',
 };
 
-/** One-line description for the Properties window's description pane ('' when there is none). */
-export function describeProperty(name: string): string {
-  return DESCRIPTIONS[name] ?? '';
+/** Descriptions that differ by control type (the same name means something else there). */
+const GAME_STRETCH = 'Returns/sets whether the game\'s screen is stretched to fill the control (False: scaled to fit, with black bars).';
+const BY_TYPE: Record<string, Record<string, string>> = {
+  GameView: { Stretch: GAME_STRETCH },
+  Game3DView: { Stretch: GAME_STRETCH },
+};
+
+/** One-line description for the Properties window's description pane ('' when there is none), for a control of `type` if given. */
+export function describeProperty(name: string, type?: string): string {
+  return (type !== undefined ? BY_TYPE[type]?.[name] : undefined) ?? DESCRIPTIONS[name] ?? '';
 }

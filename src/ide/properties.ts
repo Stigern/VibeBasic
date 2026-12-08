@@ -469,7 +469,9 @@ export function createPropertiesWindow(host: HTMLElement, ide: IdeState, opts: {
     list.replaceChildren(...els);
 
     // Description pane
-    desc.replaceChildren(...(active ? [h('b', {}, active), h('div', {}, describeProperty(active))] : []));
+    // a type's own description only when every selected object is of that type
+    const descType = ts.every(t => t.type === first.type) ? first.type : undefined;
+    desc.replaceChildren(...(active ? [h('b', {}, active), h('div', {}, describeProperty(active, descType))] : []));
 
     lockIfRunning();
 

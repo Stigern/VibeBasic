@@ -357,7 +357,7 @@ export function controlMembers(type: ControlType): Entry[] {
   const returns = RETURNS[type] ?? {};
   for (const p of def.props) {
     if (p.runtime === 'none') continue;
-    const e: Entry = { name: p.name, kind: 'property', info: describeProperty(p.name) };
+    const e: Entry = { name: p.name, kind: 'property', info: describeProperty(p.name, type) };
     const r = returns[p.name] ?? (p.kind === 'picture' ? 'Picture' : undefined);
     if (r) e.returns = r;
     out.push(e);
