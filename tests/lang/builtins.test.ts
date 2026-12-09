@@ -329,6 +329,16 @@ test('DateSerial/TimeSerial/DateValue/TimeValue', () => {
   expect((call('TimeValue', '2026-10-22 12:00') as { serial: number }).serial).toBeCloseTo(0.5, 12);
 });
 
+test.each(['y', 'd', 'w', 'ww', 'h', 'n', 's'])('DateAdd rejects out-of-range results for %s', iv => {
+  expect(() => call('DateAdd', iv, -1, dateFrom(100, 1, 1))).toThrow(err(5));
+  expect(() => call('DateAdd', iv, 1, dateFrom(9999, 12, 31, 23, 59, 59))).toThrow(err(5));
+});
+
+test('DateAdd allows the first and last supported seconds', () => {
+  expect(call('DateAdd', 's', -1, dateFrom(100, 1, 1, 0, 0, 1))).toEqual(dateFrom(100, 1, 1));
+  expect(call('DateAdd', 's', 1, dateFrom(9999, 12, 31, 23, 59, 58))).toEqual(dateFrom(9999, 12, 31, 23, 59, 59));
+});
+
 test('DateAdd', () => {
   expect(call('DateAdd', 'm', 1, dateFrom(2026, 1, 31))).toEqual(dateFrom(2026, 2, 28));
   expect(call('DateAdd', 'm', -1, dateFrom(2026, 3, 31))).toEqual(dateFrom(2026, 2, 28));

@@ -23,6 +23,17 @@ Debug.Print DateSerial(9999, 12, 32)
 Debug.Print Err.Number`)).toEqual([' 100  9999 ', ' 5 ', ' 5 ']);
 });
 
+test('DateAdd raises error 5 without overwriting the destination date', async () => {
+  expect(await run(`Dim d As Date
+d = DateSerial(2000, 1, 1)
+On Error Resume Next
+d = DateAdd("d", -1, DateSerial(100, 1, 1))
+Debug.Print Err.Number; Year(d)
+Err.Clear
+d = DateAdd("s", 1, DateSerial(9999, 12, 31) + TimeSerial(23, 59, 59))
+Debug.Print Err.Number; Year(d)`)).toEqual([' 5  2000 ', ' 5  2000 ']);
+});
+
 test('Array preserves explicit numeric Variant subtypes', async () => {
   expect(await run(`Dim v As Variant, n As Variant
 n = CByte(1)
