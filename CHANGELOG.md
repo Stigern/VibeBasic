@@ -4,6 +4,17 @@ All notable changes to VibeBasic. Format follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.25.1] - 2026-12-09
+
+**Bug fixes from the issue tracker.**
+
+### Fixed
+- RichTextBox.Find returns the right position, and selects the right text, when the text holds a letter whose lowercase is longer (such as İ). Before, the match could land one character off.
+- A VB6 form whose text or list points past the end of its .frx file now gets a line in the Import Report naming the control and property. Before, the value was quietly left empty. Valid empty values import as before.
+- A VB6 Font block keeps Strikethrough when it is imported.
+- DateAdd gives error 5 for any result outside the years 100 to 9999, with more tests (thanks to PandaHUN777, #120).
+- The test database adapter no longer fails on a 64-bit row id with some Node 22 versions.
+
 ## [0.25.0] - 2026-12-08
 
 **Games fill their window, and 3D looks more like a PlayStation 1.** GameView and Game3DView stretch the game to the whole control, 3D objects get the PlayStation's four see-through modes, and an AI answer that only thought is no longer lost.
