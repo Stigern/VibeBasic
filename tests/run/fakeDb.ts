@@ -72,10 +72,14 @@ export class FakeDb implements DatabaseApi {
     try {
       if (!params.length) {
         d.exec(sql);
-        const c = d.prepare('SELECT changes() AS n, last_insert_rowid() AS r').get() as { n: number; r: number };
+        const meta = d.prepare('SELECT changes() AS n, last_insert_rowid() AS r');
+        meta.setReadBigInts(true);   // a 64-bit rowid would not fit a JavaScript number
+        const c = meta.get() as { n: bigint; r: bigint };
         return { rowsAffected: Number(c.n), lastInsertRowid: Number(c.r) };
       }
-      const r = d.prepare(sql).run(...params.map(arg));
+      const st = d.prepare(sql);
+      st.setReadBigInts(true);   // run() converts lastInsertRowid: with BigInts it cannot throw on a 64-bit rowid
+      const r = st.run(...params.map(arg));
       return { rowsAffected: Number(r.changes), lastInsertRowid: Number(r.lastInsertRowid) };
     } catch (e) { throw vbErr(e); }
   }

@@ -145,6 +145,7 @@ export function frxBlob(b: Uint8Array, off: number): Uint8Array {
 
 /** A string entry: a 4-byte length (Text of a multi-line TextBox ...) or a 1-byte one (0xFF: a 2-byte length follows). */
 export function frxString(b: Uint8Array, off: number): string {
+  if (off >= b.length) throw new Error('the .frx offset is past its end');
   const len4 = off + 4 <= b.length ? u32(b, off) : -1;
   const [start, n] = b[off] === 0xff ? [off + 3, u16(b, off + 1)] : [off + 1, b[off]];
   const short = b.subarray(start, start + n);
@@ -154,15 +155,18 @@ export function frxString(b: Uint8Array, off: number): string {
     const long = b.subarray(off + 4, off + 4 + len4);
     if (!(long.includes(0) && !short.includes(0) && start + n <= b.length)) return decode1252(long);
   }
+  if (start + n > b.length) throw new Error('the .frx entry is cut short');
   return decode1252(short);
 }
 
 /** A string list (List of a ListBox / ComboBox): a 2-byte count, then a 2-byte length and the text of each item. */
 export function frxList(b: Uint8Array, off: number): string[] {
+  if (off + 2 > b.length) throw new Error('the .frx offset is past its end');
   const n = u16(b, off);
   const out: string[] = [];
   let p = off + 2;
-  for (let i = 0; i < n && p + 2 <= b.length; i++) {
+  for (let i = 0; i < n; i++) {
+    if (p + 2 > b.length || p + 2 + u16(b, p) > b.length) throw new Error('the .frx entry is cut short');
     const len = u16(b, p);
     out.push(decode1252(b.subarray(p + 2, p + 2 + len)));
     p += 2 + len;
@@ -268,6 +272,7 @@ function fontOf(block: FrmBlock): FontValue {
     else if (key === 'bold' && v.kind === 'num') f.bold = v.n !== 0;
     else if (key === 'italic' && v.kind === 'num') f.italic = v.n !== 0;
     else if (key === 'underline' && v.kind === 'num') f.underline = v.n !== 0;
+    else if (key === 'strikethrough' && v.kind === 'num' && v.n !== 0) f.strikethrough = true;
   }
   return f;
 }
